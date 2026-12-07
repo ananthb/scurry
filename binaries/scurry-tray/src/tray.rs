@@ -10,6 +10,7 @@
 //! process, since winit permits one event loop per process -- can reach the
 //! dongle without opening the port a second time.
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 use crate::login;
-use crate::status::{spawn_poller, Snapshot};
+use crate::status::{spawn_poller, LinkHealth, Snapshot};
 
 /// How often the menu is rebuilt, and how often a missing dongle is retried.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -126,6 +127,9 @@ struct App {
     /// while to plug the dongle back in and there is nothing to do until they
     /// do.
     link_failed: bool,
+    /// Shared with the status poller so it pauses while `link_failed` is true
+    /// and re-queries `GET_IDENTITY` after a replug.
+    link_health: Arc<LinkHealth>,
     /// When capture may next be attempted. Retrying on every poll meant
     /// `CGEventTapCreate` was called every two seconds for as long as the user
     /// took to grant Accessibility.
@@ -151,6 +155,7 @@ impl App {
             searching: None,
             next_scan: Instant::now(),
             link_failed: false,
+            link_health: Arc::new(LinkHealth::default()),
             #[cfg(target_os = "macos")]
             next_capture_try: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -207,6 +212,9 @@ impl App {
         // reported while nothing was attached cannot linger and trigger a
         // pointless reopen later.
         self.link_failed |= scurry_ctl::capture::take_link_failure();
+        self.link_health
+            .failed
+            .store(self.link_failed, Ordering::Relaxed);
 
         // Only interesting while on the radio: on the cable already, or with
         // nothing attached, the answer changes nothing and probing the serial
@@ -316,6 +324,8 @@ impl App {
         *guard = fresh;
         drop(guard);
         self.link_failed = false;
+        self.link_health.failed.store(false, Ordering::Relaxed);
+        self.link_health.generation.fetch_add(1, Ordering::Relaxed);
         self.wireless = wireless;
         eprintln!("dongle: {described} (reattached)");
 
@@ -361,6 +371,7 @@ impl App {
         spawn_poller(
             Arc::clone(&link),
             Arc::clone(&self.state),
+            Arc::clone(&self.link_health),
             Arc::clone(&self.snapshot),
         );
         self.link = Some(link);

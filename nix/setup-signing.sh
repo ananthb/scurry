@@ -38,8 +38,13 @@ openssl req -newkey rsa:2048 -nodes \
   -addext "basicConstraints=critical,CA:false" 2>/dev/null
 
 # -legacy: OpenSSL 3 writes a PKCS12 MAC that macOS's security(1) rejects with
-# "MAC verification failed during PKCS12 import".
-openssl pkcs12 -export -legacy \
+# "MAC verification failed during PKCS12 import". Stock macOS LibreSSL does not
+# accept -legacy, so only pass it when supported.
+pkcs12_args=(-export)
+if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
+  pkcs12_args+=(-legacy)
+fi
+openssl pkcs12 "${pkcs12_args[@]}" \
   -out "$tmp/cert.p12" -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
   -passout pass:scurry -name "$IDENTITY" 2>/dev/null
 

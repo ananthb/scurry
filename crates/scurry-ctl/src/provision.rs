@@ -42,6 +42,19 @@ pub struct Candidate {
 /// How long to wait for a port to prove it is already a dongle.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
+/// Result of probing a candidate serial port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortProbe {
+    /// Answered a scurry ping; already provisioned.
+    Scurry,
+    /// Opened cleanly but did not answer a ping; likely a blank board.
+    Blank,
+    /// Could not be opened due to a busy device (e.g. held by the running app).
+    InUse,
+    /// Could not be opened because of permissions or another unexpected error.
+    Unreadable(String),
+}
+
 /// Ports with a board on them that is not already running scurry.
 ///
 /// A blank board and a working dongle enumerate identically, so each port is
@@ -52,15 +65,16 @@ pub fn candidates() -> Result<Vec<Candidate>> {
     let ports = serialport::available_ports().context("enumerating serial ports")?;
     let mut out = Vec::new();
     for p in ports {
-        // macOS exposes each device twice; the tty side blocks on carrier
-        // detect and never opens.
-        if p.port_name.contains("/tty.")
-            || !(p.port_name.contains("usbmodem") || p.port_name.contains("ttyACM"))
-        {
+        if !crate::transport::serial::is_dongle_port(&p.port_name) {
             continue;
         }
-        if speaks_scurry(&p.port_name) {
-            continue;
+        match probe_port(&p.port_name) {
+            PortProbe::Scurry | PortProbe::InUse => continue,
+            PortProbe::Unreadable(reason) => {
+                eprintln!("warning: skipping {}: {reason}", p.port_name);
+                continue;
+            }
+            PortProbe::Blank => {}
         }
         let product = match &p.port_type {
             serialport::SerialPortType::UsbPort(info) => info.product.clone(),
@@ -74,19 +88,42 @@ pub fn candidates() -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
-/// True when the port answers a scurry ping. A port that cannot be opened is
-/// in use by the running app, which means it is a dongle too.
-fn speaks_scurry(port: &str) -> bool {
-    let Ok(mut dongle) = crate::transport::Dongle::open(port) else {
-        return true;
+/// Probe a port to distinguish an active scurry dongle, a blank board, a busy
+/// port held by the running app, and a port the user lacks permission to open.
+fn probe_port(port: &str) -> PortProbe {
+    let mut dongle = match crate::transport::Dongle::open(port) {
+        Ok(d) => d,
+        Err(e) => {
+            if is_permission_denied(&e) {
+                return PortProbe::Unreadable(
+                    "permission denied (install the udev rule or join the dialout group)".into(),
+                );
+            }
+            return PortProbe::InUse;
+        }
     };
     if dongle.send(scurry_proto::kind::PING, &[]).is_err() {
-        return false;
+        return PortProbe::Blank;
     }
-    matches!(
-        dongle.recv(PROBE_TIMEOUT, &mut |_| {}),
-        Ok(Some(m)) if m.kind == scurry_proto::kind::PONG
-    )
+    match dongle.recv(PROBE_TIMEOUT, &mut |_| {}) {
+        Ok(Some(m)) if m.kind == scurry_proto::kind::PONG => PortProbe::Scurry,
+        _ => PortProbe::Blank,
+    }
+}
+
+fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        if let Some(sp) = cause.downcast_ref::<serialport::Error>() {
+            return matches!(
+                sp.kind(),
+                serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+            );
+        }
+        false
+    })
 }
 
 /// Reject anything that is not a merged image before erasing a chip with it.

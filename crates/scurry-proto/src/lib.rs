@@ -306,12 +306,17 @@ impl Identity {
     /// allocates and this crate is also built no_std for the firmware.
     #[cfg(feature = "std")]
     pub fn mac_str(&self) -> String {
-        self.mac
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(":")
+        format_bda(self.mac)
     }
+}
+
+/// Format a 6-byte Bluetooth address as `"aa:bb:cc:dd:ee:ff"`.
+#[cfg(feature = "std")]
+pub fn format_bda(bda: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]
+    )
 }
 
 /// Payload of [`kind::OTA_BEGIN`].
