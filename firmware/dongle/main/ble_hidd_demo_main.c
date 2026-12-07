@@ -12,7 +12,6 @@
 #include "freertos/event_groups.h"
 #include "freertos/ringbuf.h"
 #include "esp_system.h"
-#include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -60,8 +59,16 @@
 
 #define HID_DEMO_TAG "HID_DEMO"
 
+/* Subsystem readiness flags checked by the OTA probation self-check before
+   confirming a newly flashed image. */
+static volatile bool scurry_ble_init_ok = false;
+static volatile bool scurry_hid_ready = false;
+static volatile bool scurry_usb_ready = false;
 
-static uint16_t hid_conn_id = 0;
+static bool scurry_subsystems_healthy(void)
+{
+    return scurry_ble_init_ok && scurry_hid_ready && scurry_usb_ready;
+}
 
 /* scurry spike: the demo kept exactly one conn_id and overwrote it on every
    connect, so a second host silently displaced the first. Track them all --
@@ -83,8 +90,9 @@ static bool          scurry_conn_used[SCURRY_MAX_HOSTS];
 static esp_bd_addr_t scurry_conn_bda[SCURRY_MAX_HOSTS];
 
 /* Defined with the source model further down; called from the connection
-   callbacks, which appear well before it. */
+   callbacks and SET_WIRELESS handler, which appear well before it. */
 static void scurry_controller_gone(const esp_bd_addr_t bda);
+static void scurry_controllers_reset(void);
 
 static int scurry_conn_count(void)
 {
@@ -175,7 +183,6 @@ static void scurry_conn_remove(esp_bd_addr_t bda)
         }
     }
 }
-static bool sec_conn = false;
 
 /* The six digits the stack generated for a bonding peer to confirm. Only ever
    set while the pairing window has the IO capability raised -- the rest of the
@@ -274,6 +281,7 @@ static void hidd_event_callback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *
     switch(event) {
         case ESP_HIDD_EVENT_REG_FINISH: {
             if (param->init_finish.state == ESP_HIDD_INIT_OK) {
+                scurry_hid_ready = true;
                 //esp_bd_addr_t rand_addr = {0x04,0x11,0x11,0x11,0x11,0x05};
                 esp_ble_gap_set_device_name(HIDD_DEVICE_NAME);
                 esp_ble_gap_config_adv_data(&hidd_adv_data);
@@ -288,7 +296,6 @@ static void hidd_event_callback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *
 	     break;
 		case ESP_HIDD_EVENT_BLE_CONNECT: {
             ESP_LOGI(HID_DEMO_TAG, "ESP_HIDD_EVENT_BLE_CONNECT");
-            hid_conn_id = param->connect.conn_id;
             scurry_total_conns++;
             scurry_conn_add(param->connect.conn_id, param->connect.remote_bda);
             ESP_LOGW(HID_DEMO_TAG, "scurry: conn_id=%d, %d host(s), %d link(s) total",
@@ -307,7 +314,6 @@ static void hidd_event_callback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *
             break;
         }
         case ESP_HIDD_EVENT_BLE_DISCONNECT: {
-            sec_conn = false;
             ESP_LOGI(HID_DEMO_TAG, "ESP_HIDD_EVENT_BLE_DISCONNECT");
             /* The profile supplies the peer now. Guarded anyway, because the
                version that did not took the dongle down rather than lose one
@@ -368,7 +374,6 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
            passkey on the screen for the rest of the window. */
         scurry_passkey_valid = false;
         if (param->ble_security.auth_cmpl.success) {
-            sec_conn = true;
             ESP_LOGI(HID_DEMO_TAG, "secure connection established.");
         } else {
             ESP_LOGE(HID_DEMO_TAG, "pairing failed, reason = 0x%x",
@@ -390,7 +395,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 }
 
 /* ---------------------------------------------------------------------------
- * scurry protocol v2
+ * scurry protocol v3
  *
  * 8-byte header then a length-prefixed payload. The controller sends *raw*
  * pointer motion and has no opinion about which machine it lands on -- routing
@@ -740,8 +745,8 @@ static void scurry_handle_mouse(const uint8_t *p, uint16_t len)
     int16_t dy = (int16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
     int8_t  wheel = (int8_t)p[5];
     int8_t  pan   = (int8_t)p[6];
-    /* dx/dy feed the layout only. What goes out is the absolute position the
-       layout computes, never the raw delta. */
+    /* dx/dy advance the layout engine for screen routing, and relative deltas
+       (mapped through the target's input profile) are sent over HID. */
 
     if (!scurry_layout_ready()) {
         return; /* nowhere to route: drop rather than guess */
@@ -1072,12 +1077,13 @@ static void scurry_handle_set_wireless(const uint8_t *p, uint16_t len)
     }
     if (scurry_reply_src != SCURRY_SRC_USB) {
         ESP_LOGW(HID_DEMO_TAG, "scurry: refusing to change pairing over the wireless link");
-        scurry_send_ack(SCURRY_ACK_BAD_REQUEST);
+        scurry_send_ack(SCURRY_ACK_NOT_PERMITTED);
         return;
     }
     switch (p[0]) {
     case SCURRY_WIRELESS_FORGET:
         scurry_ctl_svc_forget();
+        scurry_controllers_reset();
         scurry_send_ack(SCURRY_ACK_OK);
         break;
     case SCURRY_WIRELESS_PAIR: {
@@ -1372,10 +1378,35 @@ static void scurry_controller_gone(const esp_bd_addr_t bda)
                 scurry_driver = -1;
             }
             scurry_seq[SCURRY_SRC_BLE(i)].seen = false;
+            scurry_seq[SCURRY_SRC_BLE(i)].rejected = 0;
             scurry_framers[SCURRY_SRC_BLE(i)].filled = 0;
             return;
         }
     }
+}
+
+/* Reset all wireless controller stream state after a forget. */
+static void scurry_controllers_reset(void)
+{
+    if (scurry_driver > SCURRY_SRC_USB) {
+        scurry_driver = -1;
+    }
+    for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+        scurry_seq[SCURRY_SRC_BLE(i)].seen = false;
+        scurry_seq[SCURRY_SRC_BLE(i)].rejected = 0;
+        scurry_framers[SCURRY_SRC_BLE(i)].filled = 0;
+    }
+}
+
+static bool scurry_any_ble_controller(void)
+{
+    esp_bd_addr_t bda;
+    for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+        if (scurry_ctl_svc_slot_bda(i, bda)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Bytes the wireless controller has written, waiting for the reader task.
@@ -1421,10 +1452,13 @@ void scurry_reader_task(void *pvParameters)
         vTaskDelete(NULL);
         return;
     }
+    scurry_usb_ready = true;
     ESP_LOGI(HID_DEMO_TAG, "scurry: reading protocol v%d from USB Serial/JTAG", SCURRY_VERSION);
 
     static uint8_t chunk[256];
     while (1) {
+        scurry_ota_tick();
+
         /* Availability changes are published from the Bluetooth task and
            applied here, so only one task ever mutates the layout. It also
            rescues the pointer when the machine it was standing on goes away:
@@ -1440,13 +1474,11 @@ void scurry_reader_task(void *pvParameters)
             scurry_announce_focus(settled.to);
         }
 
-        /* pdMS_TO_TICKS, and never less than one tick: the tick is 10ms here,
-           so a raw `5 / portTICK_PERIOD_MS` truncates to zero, the read stops
-           blocking, and this loop spins at 100% until the task watchdog fires.
-           It returns the moment bytes arrive either way, so the cable keeps the
-           latency it always had; the wireless queue is drained without waiting,
-           and its worst case is one tick. */
-        TickType_t wait = pdMS_TO_TICKS(10);
+        /* Never wait less than one tick so the idle task is never starved and
+           the task watchdog cannot fire. With CONFIG_FREERTOS_HZ=1000 a 1ms
+           wait when a BLE controller is connected (2ms otherwise) keeps BLE
+           RX latency low while still waking immediately on USB bytes. */
+        TickType_t wait = pdMS_TO_TICKS(scurry_any_ble_controller() ? 1 : 2);
         int n = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), wait > 0 ? wait : 1);
         if (n > 0) {
             scurry_framer_feed(&scurry_framers[SCURRY_SRC_USB], chunk, (size_t)n,
@@ -1454,9 +1486,14 @@ void scurry_reader_task(void *pvParameters)
         }
 
         if (scurry_ble_rb != NULL) {
-            size_t got = 0;
-            uint8_t *item = (uint8_t *)xRingbufferReceive(scurry_ble_rb, &got, 0);
-            if (item != NULL) {
+            /* Drain all queued BLE items per iteration (capped so a heavy
+               wireless burst cannot starve USB reads or housekeeping). */
+            for (int drained = 0; drained < 32; drained++) {
+                size_t got = 0;
+                uint8_t *item = (uint8_t *)xRingbufferReceive(scurry_ble_rb, &got, 0);
+                if (item == NULL) {
+                    break;
+                }
                 if (got >= 2) {
                     int slot = item[0];
                     if (slot >= 0 && slot < SCURRY_MAX_CONTROLLERS) {
@@ -1574,14 +1611,21 @@ void app_main(void)
         return;
     }
 
-    if((ret = esp_hidd_profile_init()) != ESP_OK) {
-        ESP_LOGE(HID_DEMO_TAG, "%s init bluedroid failed", __func__);
+    bool ble_ok = true;
+    if ((ret = esp_hidd_profile_init()) != ESP_OK) {
+        ESP_LOGE(HID_DEMO_TAG, "%s init hidd profile failed", __func__);
+        ble_ok = false;
     }
 
-
     ///register the callback function to the gap module
-    esp_ble_gap_register_callback(gap_event_handler);
-    esp_hidd_register_callbacks(hidd_event_callback);
+    if (esp_ble_gap_register_callback(gap_event_handler) != ESP_OK) {
+        ESP_LOGE(HID_DEMO_TAG, "%s register gap callback failed", __func__);
+        ble_ok = false;
+    }
+    if (esp_hidd_register_callbacks(hidd_event_callback) != ESP_OK) {
+        ESP_LOGE(HID_DEMO_TAG, "%s register hidd callbacks failed", __func__);
+        ble_ok = false;
+    }
 
     /* The wireless control link. Experimental: the cable remains the
        configuration path, the fallback, and the only way to authorise a
@@ -1593,6 +1637,7 @@ void app_main(void)
     scurry_ble_rb = xRingbufferCreate(2048, RINGBUF_TYPE_NOSPLIT);
     if (scurry_ble_rb == NULL) {
         ESP_LOGE(HID_DEMO_TAG, "scurry: no memory for the wireless receive buffer");
+        ble_ok = false;
     }
     scurry_ctl_svc_init(scurry_ble_rx);
     /* Ask for a large MTU so a config reply is a handful of notifications
@@ -1600,7 +1645,9 @@ void app_main(void)
     esp_ble_gatt_set_local_mtu(247);
     if (esp_ble_gatts_app_register(SCURRY_CTL_APP_ID) != ESP_OK) {
         ESP_LOGE(HID_DEMO_TAG, "scurry: could not register the control service");
+        ble_ok = false;
     }
+    scurry_ble_init_ok = ble_ok;
 
     /* set the security iocap & auth_req & key size & init key response key parameters to the stack*/
     esp_ble_auth_req_t auth_req = ESP_LE_AUTH_BOND;     //bonding with peer device after authentication
@@ -1632,7 +1679,6 @@ void app_main(void)
     scurry_led_start(scurry_display_poll);
 
     /* If this image arrived over the wire it is on probation until it has
-       stayed up a while. Started last, so "stayed up" means everything above
-       came up too. */
-    scurry_ota_start_self_check();
+       stayed up a while and core subsystems (BLE, HID, USB) came up cleanly. */
+    scurry_ota_start_self_check(scurry_subsystems_healthy);
 }

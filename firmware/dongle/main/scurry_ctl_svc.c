@@ -85,10 +85,61 @@ static uint16_t handles[SCURRY_IDX_NB];
 static esp_gatt_if_t ctl_gatts_if = ESP_GATT_IF_NONE;
 static scurry_ctl_rx_cb_t rx_cb;
 
-/* Negotiated ATT MTU, which bounds a single notification at mtu-3. Frames
- * larger than that are split; the controller reassembles from the byte stream
- * exactly as the dongle does for writes coming the other way. */
-static uint16_t ctl_mtu = 23;
+/* Negotiated ATT MTU per controller slot, which bounds a single notification at
+ * mtu-3. Frames larger than that are split; the controller reassembles from the
+ * byte stream exactly as the dongle does for writes coming the other way. */
+#define CTL_DEFAULT_MTU 23
+static uint16_t ctl_mtu[SCURRY_MAX_CONTROLLERS];
+
+/* ESP_GATTS_MTU_EVT often arrives before the peer's first write creates a
+ * conns[] entry. Remember recent (conn_id, mtu) pairs so conn_slot() can pick
+ * up the negotiated MTU regardless of event ordering. */
+#define CTL_PENDING_MTU_MAX 8
+struct ctl_pending_mtu {
+    bool used;
+    uint16_t conn_id;
+    uint16_t mtu;
+};
+static struct ctl_pending_mtu pending_mtu[CTL_PENDING_MTU_MAX];
+
+static void pending_mtu_set(uint16_t conn_id, uint16_t mtu)
+{
+    int free_idx = -1;
+    for (int i = 0; i < CTL_PENDING_MTU_MAX; i++) {
+        if (pending_mtu[i].used && pending_mtu[i].conn_id == conn_id) {
+            pending_mtu[i].mtu = mtu;
+            return;
+        }
+        if (!pending_mtu[i].used && free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = free_idx >= 0 ? free_idx : 0;
+    pending_mtu[idx].used = true;
+    pending_mtu[idx].conn_id = conn_id;
+    pending_mtu[idx].mtu = mtu;
+}
+
+static uint16_t pending_mtu_take(uint16_t conn_id)
+{
+    for (int i = 0; i < CTL_PENDING_MTU_MAX; i++) {
+        if (pending_mtu[i].used && pending_mtu[i].conn_id == conn_id) {
+            uint16_t mtu = pending_mtu[i].mtu;
+            pending_mtu[i].used = false;
+            return mtu;
+        }
+    }
+    return CTL_DEFAULT_MTU;
+}
+
+static void pending_mtu_clear(uint16_t conn_id)
+{
+    for (int i = 0; i < CTL_PENDING_MTU_MAX; i++) {
+        if (pending_mtu[i].used && pending_mtu[i].conn_id == conn_id) {
+            pending_mtu[i].used = false;
+        }
+    }
+}
 
 /* Connected controllers.
  *
@@ -267,10 +318,29 @@ uint32_t scurry_ctl_svc_pairing_remaining(void)
 
 void scurry_ctl_svc_forget(void)
 {
+    /* Close active controller links and drop BLE bond keys before wiping our
+     * tables, so a forgotten controller cannot keep writing on an open link or
+     * silently reconnect using cached keys. */
+    for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+        if (conns[i].used) {
+            esp_ble_gap_disconnect(conns[i].bda);
+            if (!scurry_ctl_svc_is_pinned(conns[i].bda)) {
+                esp_ble_remove_bond_device(conns[i].bda);
+            }
+        }
+    }
+    for (int i = 0; i < pin_count; i++) {
+        esp_ble_remove_bond_device(pins[i]);
+    }
+
     pin_count = 0;
     memset(pins, 0, sizeof(pins));
     scurry_ctl_svc_close_pairing();
     memset(conns, 0, sizeof(conns));
+    memset(pending_mtu, 0, sizeof(pending_mtu));
+    for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+        ctl_mtu[i] = CTL_DEFAULT_MTU;
+    }
     pins_save();
     ESP_LOGI(TAG, "all wireless controllers forgotten");
 }
@@ -310,7 +380,10 @@ static int conn_slot(uint16_t conn_id, const esp_bd_addr_t bda)
 {
     for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
         if (conns[i].used && same(conns[i].bda, bda)) {
-            conns[i].conn_id = conn_id;
+            if (conns[i].conn_id != conn_id) {
+                conns[i].conn_id = conn_id;
+                ctl_mtu[i] = pending_mtu_take(conn_id);
+            }
             return i;
         }
     }
@@ -320,6 +393,7 @@ static int conn_slot(uint16_t conn_id, const esp_bd_addr_t bda)
             conns[i].subscribed = false;
             conns[i].conn_id = conn_id;
             memcpy(conns[i].bda, bda, sizeof(esp_bd_addr_t));
+            ctl_mtu[i] = pending_mtu_take(conn_id);
             return i;
         }
     }
@@ -329,6 +403,10 @@ static int conn_slot(uint16_t conn_id, const esp_bd_addr_t bda)
 void scurry_ctl_svc_init(scurry_ctl_rx_cb_t on_rx)
 {
     rx_cb = on_rx;
+    for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+        ctl_mtu[i] = CTL_DEFAULT_MTU;
+    }
+    memset(pending_mtu, 0, sizeof(pending_mtu));
     pins_load();
 }
 
@@ -351,21 +429,24 @@ void scurry_ctl_svc_on_disconnect(esp_bd_addr_t bda)
 {
     for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
         if (conns[i].used && same(conns[i].bda, bda)) {
+            pending_mtu_clear(conns[i].conn_id);
             conns[i].used = false;
             conns[i].subscribed = false;
+            ctl_mtu[i] = CTL_DEFAULT_MTU;
             ESP_LOGI(TAG, "controller %d disconnected", i);
             return;
         }
     }
 }
 
-/* Send to one connection, splitting at the negotiated MTU. */
+/* Send to one connection, splitting at that slot's negotiated MTU. */
 void scurry_ctl_svc_notify_slot(int slot, const uint8_t *data, uint16_t len)
 {
     if (!scurry_ctl_svc_slot_ready(slot) || ctl_gatts_if == ESP_GATT_IF_NONE || len == 0) {
         return;
     }
-    uint16_t chunk = ctl_mtu > 3 ? ctl_mtu - 3 : 20;
+    uint16_t mtu = ctl_mtu[slot];
+    uint16_t chunk = mtu > 3 ? mtu - 3 : 20;
     if (chunk > CTL_VAL_MAX) {
         chunk = CTL_VAL_MAX;
     }
@@ -374,8 +455,14 @@ void scurry_ctl_svc_notify_slot(int slot, const uint8_t *data, uint16_t len)
         if (n > chunk) {
             n = chunk;
         }
-        esp_ble_gatts_send_indicate(ctl_gatts_if, conns[slot].conn_id,
-                                    handles[SCURRY_IDX_EVENT_VAL], n, (uint8_t *)data + off, false);
+        esp_err_t err = esp_ble_gatts_send_indicate(ctl_gatts_if, conns[slot].conn_id,
+                                                    handles[SCURRY_IDX_EVENT_VAL], n,
+                                                    (uint8_t *)data + off, false);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "notify slot %d failed at %u/%u: %s", slot, (unsigned)off,
+                     (unsigned)len, esp_err_to_name(err));
+            return;
+        }
     }
 }
 
@@ -451,12 +538,26 @@ void scurry_ctl_svc_gatts_event(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         break;
     }
 
-    case ESP_GATTS_MTU_EVT:
-        ctl_mtu = param->mtu.mtu;
-        ESP_LOGI(TAG, "ATT MTU is %u", (unsigned)ctl_mtu);
+    case ESP_GATTS_MTU_EVT: {
+        bool matched = false;
+        for (int i = 0; i < SCURRY_MAX_CONTROLLERS; i++) {
+            if (conns[i].used && conns[i].conn_id == param->mtu.conn_id) {
+                ctl_mtu[i] = param->mtu.mtu;
+                matched = true;
+                ESP_LOGI(TAG, "controller %d ATT MTU is %u", i, (unsigned)ctl_mtu[i]);
+                break;
+            }
+        }
+        if (!matched) {
+            pending_mtu_set(param->mtu.conn_id, param->mtu.mtu);
+            ESP_LOGI(TAG, "conn %u ATT MTU is %u (pending slot)", (unsigned)param->mtu.conn_id,
+                     (unsigned)param->mtu.mtu);
+        }
         break;
+    }
 
     case ESP_GATTS_DISCONNECT_EVT:
+        pending_mtu_clear(param->disconnect.conn_id);
         scurry_ctl_svc_on_disconnect(param->disconnect.remote_bda);
         break;
 
