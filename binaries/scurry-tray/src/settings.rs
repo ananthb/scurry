@@ -77,8 +77,7 @@ impl SettingsApp {
                 // fixes it, and saying so beats reporting "loaded 0".
                 self.screens = Vec::new();
                 self.message = Some(Err(
-                    "The dongle has no layout stored. Add your screens and save."
-                        .to_string(),
+                    "The dongle has no layout stored. Add your screens and save.".to_string(),
                 ));
             }
             Ok(cfg) => {
@@ -94,7 +93,9 @@ impl SettingsApp {
     }
 
     fn save(&mut self) {
-        let cfg = Config { screens: self.screens.clone() };
+        let cfg = Config {
+            screens: self.screens.clone(),
+        };
         match status::save_config(&cfg) {
             Ok(()) => self.message = Some(Ok("Saved to the dongle".into())),
             Err(e) => self.message = Some(Err(format!("{e}"))),
@@ -107,10 +108,16 @@ impl eframe::App for SettingsApp {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.tab == Tab::Layout, "Virtual desktop").clicked() {
+                if ui
+                    .selectable_label(self.tab == Tab::Layout, "Virtual desktop")
+                    .clicked()
+                {
                     self.tab = Tab::Layout;
                 }
-                if ui.selectable_label(self.tab == Tab::Firmware, "Firmware").clicked() {
+                if ui
+                    .selectable_label(self.tab == Tab::Firmware, "Firmware")
+                    .clicked()
+                {
                     // Checked on arrival rather than at startup: it makes two
                     // network-ish calls, and the layout tab is what most opens
                     // of this window are for.
@@ -194,7 +201,9 @@ impl eframe::App for SettingsApp {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label("Name");
-                            ui.add(egui::TextEdit::singleline(&mut screen.name).desired_width(140.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut screen.name).desired_width(140.0),
+                            );
                             ui.label("Node");
                             ui.add(egui::DragValue::new(&mut screen.node).range(0..=4));
                             if screen.node == 0 {
@@ -236,18 +245,15 @@ impl eframe::App for SettingsApp {
                                 let before = (swap, input.mouse_scale, input.natural_scroll);
 
                                 ui.label("Input");
-                                ui.checkbox(&mut swap, "Cmd → Ctrl")
-                                    .on_hover_text(
-                                        "Send Ctrl where this Mac sends Cmd, so shortcuts work \
+                                ui.checkbox(&mut swap, "Cmd → Ctrl").on_hover_text(
+                                    "Send Ctrl where this Mac sends Cmd, so shortcuts work \
                                          on a PC-style target.",
-                                    );
+                                );
                                 ui.checkbox(&mut input.natural_scroll, "Invert scroll");
                                 let mut scale = input.mouse_scale.unwrap_or(100);
                                 ui.label("Speed");
                                 ui.add(
-                                    egui::DragValue::new(&mut scale)
-                                        .suffix("%")
-                                        .range(10..=400),
+                                    egui::DragValue::new(&mut scale).suffix("%").range(10..=400),
                                 );
 
                                 input.mouse_scale = (scale != 100).then_some(scale);
@@ -271,8 +277,16 @@ impl eframe::App for SettingsApp {
                             ui.add(egui::DragValue::new(&mut screen.y).prefix("y "));
                             ui.separator();
                             ui.label("Size");
-                            ui.add(egui::DragValue::new(&mut screen.width).prefix("w ").range(1..=32767));
-                            ui.add(egui::DragValue::new(&mut screen.height).prefix("h ").range(1..=32767));
+                            ui.add(
+                                egui::DragValue::new(&mut screen.width)
+                                    .prefix("w ")
+                                    .range(1..=32767),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut screen.height)
+                                    .prefix("h ")
+                                    .range(1..=32767),
+                            );
                         });
                     });
                     ui.add_space(4.0);

@@ -320,7 +320,10 @@ pub fn resync_cursor() {
     unsafe {
         report(
             "CGWarpMouseCursorPosition",
-            CGWarpMouseCursorPosition(CGPoint { x: x as f64, y: y as f64 }),
+            CGWarpMouseCursorPosition(CGPoint {
+                x: x as f64,
+                y: y as f64,
+            }),
         );
     }
 }

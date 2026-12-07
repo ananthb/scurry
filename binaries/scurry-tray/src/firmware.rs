@@ -145,8 +145,7 @@ impl FirmwarePane {
                     }
                     Source::File(path) => {
                         *progress.lock().unwrap() = Progress::Working("Reading the image…".into());
-                        std::fs::read(&path)
-                            .map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
+                        std::fs::read(&path).map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
                     }
                     Source::Provision { .. } => unreachable!("handled above"),
                 };
@@ -203,7 +202,10 @@ impl FirmwarePane {
                 if let Some(product) = &board.product {
                     ui.weak(product);
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Flash scurry onto it")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Flash scurry onto it"))
+                    .clicked()
+                {
                     chosen = Some(board.port.clone());
                 }
             });
@@ -251,7 +253,11 @@ impl FirmwarePane {
                 let running = info.version_str();
                 ui.label(format!(
                     "Dongle is running {}",
-                    if running.is_empty() { "an unversioned build" } else { running }
+                    if running.is_empty() {
+                        "an unversioned build"
+                    } else {
+                        running
+                    }
                 ));
                 if info.pending_verify {
                     ui.label(
@@ -269,7 +275,11 @@ impl FirmwarePane {
             }
         }
 
-        let running = self.info.as_ref().map(|i| i.version_str().to_string()).unwrap_or_default();
+        let running = self
+            .info
+            .as_ref()
+            .map(|i| i.version_str().to_string())
+            .unwrap_or_default();
         let busy = self.busy();
 
         ui.separator();
@@ -277,7 +287,10 @@ impl FirmwarePane {
         match self.latest.clone() {
             Some(rel) if update::is_newer(&rel.tag, &running) => {
                 ui.label(format!("{} is available.", rel.tag));
-                if ui.add_enabled(!busy, egui::Button::new("Install update")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Install update"))
+                    .clicked()
+                {
                     self.start(Source::Release(rel));
                 }
             }
@@ -286,7 +299,10 @@ impl FirmwarePane {
                 // Reinstalling the same version is how somebody recovers from a
                 // half-finished update, so it stays available rather than being
                 // hidden behind "you don't need this".
-                if ui.add_enabled(!busy, egui::Button::new("Reinstall")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Reinstall"))
+                    .clicked()
+                {
                     self.start(Source::Release(rel));
                 }
             }
@@ -296,7 +312,10 @@ impl FirmwarePane {
                         .clone()
                         .unwrap_or_else(|| "Release not checked yet.".into()),
                 );
-                if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Check for updates"))
+                    .clicked()
+                {
                     self.refresh();
                 }
             }
@@ -311,7 +330,10 @@ impl FirmwarePane {
                     .desired_width(320.0),
             );
             let ready = !busy && !self.local_path.trim().is_empty();
-            if ui.add_enabled(ready, egui::Button::new("Install file")).clicked() {
+            if ui
+                .add_enabled(ready, egui::Button::new("Install file"))
+                .clicked()
+            {
                 self.start(Source::File(self.local_path.trim().to_string()));
             }
         });
@@ -357,5 +379,8 @@ enum Source {
     File(String),
     /// First flash of a blank board on this port, from the latest release or
     /// a local image.
-    Provision { port: String, file: Option<String> },
+    Provision {
+        port: String,
+        file: Option<String>,
+    },
 }

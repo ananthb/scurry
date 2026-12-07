@@ -31,7 +31,9 @@ pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("scurry.sock");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join(".scurry.sock")
 }
 
@@ -118,8 +120,13 @@ impl DaemonState {
     /// oldest outstanding request. A reply nobody is waiting for is dropped;
     /// that is the late answer to a request that already timed out.
     pub fn deliver(&self, kind: u8, payload: Vec<u8>) {
-        let Ok(mut waiters) = self.waiters.lock() else { return };
-        let mut target = waiters.list.iter().position(|w| w.want == kind && w.reply.is_none());
+        let Ok(mut waiters) = self.waiters.lock() else {
+            return;
+        };
+        let mut target = waiters
+            .list
+            .iter()
+            .position(|w| w.want == kind && w.reply.is_none());
         if target.is_none() && kind == kind::ACK {
             // Nobody asked for an ACK, so this one refuses a request that
             // wanted something else -- the oldest still outstanding.
@@ -132,7 +139,9 @@ impl DaemonState {
     }
 
     fn table(&self) -> Result<MutexGuard<'_, Waiters>> {
-        self.waiters.lock().map_err(|_| anyhow::anyhow!("reply table poisoned"))
+        self.waiters
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reply table poisoned"))
     }
 
     /// Register a waiter for `want` and return its handle.
@@ -140,7 +149,11 @@ impl DaemonState {
         let mut waiters = self.table()?;
         let id = waiters.next_id;
         waiters.next_id += 1;
-        waiters.list.push(Waiter { id, want, reply: None });
+        waiters.list.push(Waiter {
+            id,
+            want,
+            reply: None,
+        });
         Ok(Pending { state: self, id })
     }
 
@@ -170,7 +183,10 @@ impl DaemonState {
         }
 
         let Some(reply) = pending.wait(timeout)? else {
-            anyhow::bail!("the dongle did not answer {} within {timeout:?}", kind_name(kind));
+            anyhow::bail!(
+                "the dongle did not answer {} within {timeout:?}",
+                kind_name(kind)
+            );
         };
         Ok(reply)
     }
@@ -289,11 +305,7 @@ enum Served {
     Done,
 }
 
-fn handle(
-    stream: &UnixStream,
-    dongle: &Arc<Mutex<Dongle>>,
-    state: &DaemonState,
-) -> Result<Served> {
+fn handle(stream: &UnixStream, dongle: &Arc<Mutex<Dongle>>, state: &DaemonState) -> Result<Served> {
     let mut stream = stream;
     let mut header = [0u8; HEADER_LEN];
     // A clean hangup between requests is how a client says it is finished, not
@@ -307,7 +319,9 @@ fn handle(
 
     let mut payload = vec![0u8; h.len as usize];
     if h.len > 0 {
-        stream.read_exact(&mut payload).context("reading request payload")?;
+        stream
+            .read_exact(&mut payload)
+            .context("reading request payload")?;
     }
 
     // Every request is for the dongle. Forward it and relay the answer.
@@ -362,7 +376,10 @@ impl Client {
     pub fn connect() -> Result<Self> {
         let path = socket_path();
         let stream = UnixStream::connect(&path).with_context(|| {
-            format!("connecting to {} (is `scurry-ctl run` going?)", path.display())
+            format!(
+                "connecting to {} (is `scurry-ctl run` going?)",
+                path.display()
+            )
         })?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         Ok(Self { stream })
@@ -386,7 +403,9 @@ impl Client {
         self.stream.flush()?;
 
         let mut head = [0u8; HEADER_LEN];
-        self.stream.read_exact(&mut head).context("reading reply header")?;
+        self.stream
+            .read_exact(&mut head)
+            .context("reading reply header")?;
         if head[0] != MAGIC || head[1] != VERSION {
             anyhow::bail!("reply is not a scurry message");
         }
@@ -395,7 +414,9 @@ impl Client {
             anyhow::bail!("reply payload of {len} bytes is implausible");
         }
         let mut payload = vec![0u8; len];
-        self.stream.read_exact(&mut payload).context("reading reply payload")?;
+        self.stream
+            .read_exact(&mut payload)
+            .context("reading reply payload")?;
         Ok((head[2], payload))
     }
 }
@@ -438,7 +459,11 @@ mod tests {
         state.deliver(kind::ACK, vec![ack::INVALID_LAYOUT]);
         let refused = Some((kind::ACK, vec![ack::INVALID_LAYOUT]));
         assert_eq!(write.wait(PATIENT).unwrap(), refused);
-        assert_eq!(cfg.wait(BRIEF).unwrap(), None, "the layout query is still outstanding");
+        assert_eq!(
+            cfg.wait(BRIEF).unwrap(),
+            None,
+            "the layout query is still outstanding"
+        );
     }
 
     #[test]
@@ -448,7 +473,10 @@ mod tests {
         let second = state.register(kind::STATUS).unwrap();
 
         state.deliver(kind::ACK, vec![ack::BAD_REQUEST]);
-        assert_eq!(first.wait(PATIENT).unwrap(), Some((kind::ACK, vec![ack::BAD_REQUEST])));
+        assert_eq!(
+            first.wait(PATIENT).unwrap(),
+            Some((kind::ACK, vec![ack::BAD_REQUEST]))
+        );
         assert_eq!(second.wait(BRIEF).unwrap(), None);
     }
 
@@ -463,7 +491,11 @@ mod tests {
 
         let status = state.register(kind::STATUS).unwrap();
         state.deliver(kind::CONFIG, vec![9]);
-        assert_eq!(status.wait(BRIEF).unwrap(), None, "the status request wants a status");
+        assert_eq!(
+            status.wait(BRIEF).unwrap(),
+            None,
+            "the status request wants a status"
+        );
         state.deliver(kind::STATUS, vec![7]);
         assert_eq!(status.wait(PATIENT).unwrap(), Some((kind::STATUS, vec![7])));
     }

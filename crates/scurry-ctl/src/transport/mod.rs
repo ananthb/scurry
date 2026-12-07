@@ -42,7 +42,10 @@ pub struct Framer {
 
 impl Framer {
     pub fn with_capacity(n: usize) -> Self {
-        Self { buf: Vec::with_capacity(n), log_partial: String::new() }
+        Self {
+            buf: Vec::with_capacity(n),
+            log_partial: String::new(),
+        }
     }
 
     pub fn push(&mut self, data: &[u8]) {
@@ -78,7 +81,10 @@ impl Framer {
                     // stream stayed misaligned from the first message that
                     // happened to follow log output -- which is most of them.
                     self.buf.drain(..skipped + total);
-                    return Some(Message { kind: h.kind, payload });
+                    return Some(Message {
+                        kind: h.kind,
+                        payload,
+                    });
                 }
                 Err(_) => {
                     skipped += 1;

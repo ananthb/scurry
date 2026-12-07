@@ -234,7 +234,16 @@ pub unsafe extern "C" fn scurry_map_mouse(
         (wheel, pan)
     };
 
-    core::ptr::write(out, ScurryMouse { buttons, dx, dy, wheel, pan });
+    core::ptr::write(
+        out,
+        ScurryMouse {
+            buttons,
+            dx,
+            dy,
+            wheel,
+            pan,
+        },
+    );
     0
 }
 
@@ -366,10 +375,26 @@ pub unsafe extern "C" fn scurry_layout_settle(out: *mut ScurryRoute) -> i32 {
     HAS_PENDING.store(false, Ordering::Release);
     layout.set_available(PENDING_MASK.load(Ordering::Relaxed));
 
-    let Some(Motion::Crossed { from, to, edge, ratio, .. }) = layout.home_if_stranded() else {
+    let Some(Motion::Crossed {
+        from,
+        to,
+        edge,
+        ratio,
+        ..
+    }) = layout.home_if_stranded()
+    else {
         return 0;
     };
-    core::ptr::write(out, ScurryRoute { crossed: 1, from, to, edge: edge_to_wire(edge), ratio });
+    core::ptr::write(
+        out,
+        ScurryRoute {
+            crossed: 1,
+            from,
+            to,
+            edge: edge_to_wire(edge),
+            ratio,
+        },
+    );
     1
 }
 
@@ -396,12 +421,26 @@ pub unsafe extern "C" fn scurry_layout_advance(dx: i32, dy: i32, out: *mut Scurr
     let motion = layout.advance(dx, dy);
 
     let r = match motion {
-        Motion::Stayed { node, .. } => {
-            ScurryRoute { crossed: 0, from: node, to: node, edge: 0, ratio: 0 }
-        }
-        Motion::Crossed { from, to, edge, ratio, .. } => {
-            ScurryRoute { crossed: 1, from, to, edge: edge_to_wire(edge), ratio }
-        }
+        Motion::Stayed { node, .. } => ScurryRoute {
+            crossed: 0,
+            from: node,
+            to: node,
+            edge: 0,
+            ratio: 0,
+        },
+        Motion::Crossed {
+            from,
+            to,
+            edge,
+            ratio,
+            ..
+        } => ScurryRoute {
+            crossed: 1,
+            from,
+            to,
+            edge: edge_to_wire(edge),
+            ratio,
+        },
     };
     core::ptr::write(out, r);
     0
