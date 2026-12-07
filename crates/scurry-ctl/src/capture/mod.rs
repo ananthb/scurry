@@ -42,18 +42,17 @@ fn apply_focus(_node: u8) {}
 #[cfg(not(target_os = "macos"))]
 pub fn resync_cursor() {}
 
-/// True while a thread is draining the dongle.
-static READER_RUNNING: AtomicBool = AtomicBool::new(false);
-
-/// Asks the reader to come home.
+/// Per-generation handles for the active reader thread.
 ///
-/// The reader's only exit used to be a read failure, which is right for a
-/// device that vanished and wrong for a link being deliberately replaced --
-/// swapping the `Dongle` inside the mutex does not reach the reader, because it
-/// holds its own clone. Without this, switching from the radio to the cable
-/// would leave the reader on the radio while everything else talked over the
-/// cable.
-static READER_STOP: AtomicBool = AtomicBool::new(false);
+/// Each reader gets its own `stop` and `running` flags so a slow-exiting old
+/// reader can never race with or cancel a newly started replacement.
+struct ReaderSlot {
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+}
+
+/// The currently active reader generation, if any.
+static READER: Mutex<Option<ReaderSlot>> = Mutex::new(None);
 
 /// Set when a reader stops because the link failed, and cleared by
 /// [`take_link_failure`].
@@ -98,23 +97,41 @@ pub fn take_link_failure() -> bool {
 ///
 /// Bounded, because a reader wedged in a driver call must not wedge the caller
 /// too -- the menu is drawn on that thread. It waits a little over one read
-/// timeout, which is all a healthy reader needs.
+/// timeout, which is all a healthy reader needs. Because each reader has its
+/// own stop flag, an old reader that exits after the deadline still sees its
+/// stop flag set and cannot interfere with a new reader.
 pub fn stop_reader() {
-    if !READER_RUNNING.load(Ordering::SeqCst) {
+    let slot = {
+        let mut guard = READER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(slot) = slot else {
         return;
-    }
-    READER_STOP.store(true, Ordering::SeqCst);
+    };
+    slot.stop.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_millis(600);
-    while READER_RUNNING.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+    while slot.running.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    READER_STOP.store(false, Ordering::SeqCst);
 }
 
 pub fn watch(dongle: &Arc<Mutex<Dongle>>, state: &Arc<DaemonState>) -> Result<()> {
-    if READER_RUNNING.swap(true, Ordering::SeqCst) {
-        return Ok(());
-    }
+    let (stop, running) = {
+        let mut guard = READER.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.running.load(Ordering::SeqCst))
+        {
+            return Ok(());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        *guard = Some(ReaderSlot {
+            stop: Arc::clone(&stop),
+            running: Arc::clone(&running),
+        });
+        (stop, running)
+    };
     let cloned = {
         let guard = dongle.lock().map_err(|_| anyhow!("dongle lock poisoned"))?;
         guard.try_clone()
@@ -122,7 +139,7 @@ pub fn watch(dongle: &Arc<Mutex<Dongle>>, state: &Arc<DaemonState>) -> Result<()
     let mut reader = match cloned {
         Ok(r) => r,
         Err(e) => {
-            READER_RUNNING.store(false, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
             return Err(e);
         }
     };
@@ -132,7 +149,7 @@ pub fn watch(dongle: &Arc<Mutex<Dongle>>, state: &Arc<DaemonState>) -> Result<()
         let mut on_log = |line: &str| eprintln!("[dongle] {line}");
         let mut asked_to_stop = false;
         loop {
-            if READER_STOP.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) {
                 asked_to_stop = true;
                 break;
             }
@@ -158,19 +175,18 @@ pub fn watch(dongle: &Arc<Mutex<Dongle>>, state: &Arc<DaemonState>) -> Result<()
         // on the announcement immediately asks for a new reader, and if this
         // still read as running that request would be dropped on the floor --
         // leaving the reattached dongle with nobody reading it.
-        READER_RUNNING.store(false, Ordering::SeqCst);
-
-        // Bring the pointer home before announcing anything. An unplug while it
-        // was on another machine would otherwise leave FOCUS stuck non-zero for
-        // good: the cursor stays hidden, every event is swallowed, and the Mac
-        // looks frozen with no pointer and no way to click anything.
-        apply_focus(0);
-        state.focus.store(0, Ordering::Relaxed);
+        running.store(false, Ordering::SeqCst);
 
         // Only a link that broke is a failure. One that was asked to stop is
-        // about to be replaced by the caller, and announcing a failure would
-        // send it round the reattach path it is already in the middle of.
+        // about to be replaced by the caller, and resetting focus or announcing
+        // a failure could clobber the replacement reader.
         if !asked_to_stop {
+            // Bring the pointer home before announcing anything. An unplug while it
+            // was on another machine would otherwise leave FOCUS stuck non-zero for
+            // good: the cursor stays hidden, every event is swallowed, and the Mac
+            // looks frozen with no pointer and no way to click anything.
+            apply_focus(0);
+            state.focus.store(0, Ordering::Relaxed);
             LINK_FAILED.store(true, Ordering::SeqCst);
         }
     });

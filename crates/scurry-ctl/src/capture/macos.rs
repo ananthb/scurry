@@ -30,9 +30,9 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use core_foundation::base::TCFType;
 use core_foundation::mach_port::{CFMachPort, CFMachPortRef};
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopSource};
@@ -213,10 +213,10 @@ static BOUNDS_H: AtomicI32 = AtomicI32::new(1);
 
 fn refresh_display_bounds() {
     let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    BOUNDS_X.store(r.origin.x as i32, Ordering::Relaxed);
-    BOUNDS_Y.store(r.origin.y as i32, Ordering::Relaxed);
-    BOUNDS_W.store((r.size.width as i32).max(1), Ordering::Relaxed);
-    BOUNDS_H.store((r.size.height as i32).max(1), Ordering::Relaxed);
+    BOUNDS_X.store(r.origin.x.floor() as i32, Ordering::Relaxed);
+    BOUNDS_Y.store(r.origin.y.floor() as i32, Ordering::Relaxed);
+    BOUNDS_W.store((r.size.width.round() as i32).max(1), Ordering::Relaxed);
+    BOUNDS_H.store((r.size.height.round() as i32).max(1), Ordering::Relaxed);
 }
 
 fn display_bounds() -> Bounds {
@@ -248,10 +248,22 @@ extern "C" fn restore_cursor() {
     }
 }
 
-extern "C" fn on_signal(_sig: i32) {
-    restore_cursor();
-    // _exit, not exit: async-signal-safe, and destructors would race here.
-    unsafe { libc::_exit(130) };
+/// Write end of the self-pipe used by [`on_signal`] to wake the cleanup thread.
+/// CoreGraphics calls are not async-signal-safe, so the signal handler only
+/// writes a single byte to this pipe and the dedicated thread performs cursor
+/// restoration on a normal stack.
+static SIGNAL_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: i32) {
+    let fd = SIGNAL_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        unsafe {
+            let _ = libc::write(fd, (&b as *const u8).cast::<c_void>(), 1);
+        }
+    } else {
+        unsafe { libc::_exit(128 + sig) };
+    }
 }
 
 /// Registered once per process. `install()` is retried until Accessibility is
@@ -262,6 +274,32 @@ static CLEANUP: Once = Once::new();
 fn install_cleanup() {
     CLEANUP.call_once(|| unsafe {
         libc::atexit(restore_cursor);
+        let mut fds = [-1i32; 2];
+        if libc::pipe(fds.as_mut_ptr()) == 0 {
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            let flags = libc::fcntl(write_fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            SIGNAL_PIPE_W.store(write_fd, Ordering::Relaxed);
+            let _ = std::thread::Builder::new()
+                .name("scurry-signal".into())
+                .spawn(move || {
+                    let mut sig = 0u8;
+                    loop {
+                        let n = unsafe {
+                            libc::read(read_fd, (&mut sig as *mut u8).cast::<c_void>(), 1)
+                        };
+                        if n > 0 {
+                            restore_cursor();
+                            std::process::exit(128 + sig as i32);
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+        }
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);
         libc::signal(libc::SIGHUP, on_signal as *const () as usize);
@@ -383,6 +421,12 @@ pub(super) fn set_focus(node: u8) {
             // Hide as well as freeze: a stationary visible cursor reads as a
             // hung Mac rather than as input having gone elsewhere.
         } else {
+            // Clear any buttons or keys tracked while remote so returning to
+            // local cannot carry stale state forward.
+            BUTTONS.store(0, Ordering::Relaxed);
+            if let Ok(mut held) = HELD.lock() {
+                *held = [0u8; 6];
+            }
             // `hold_cursor` warps the cursor, and a warp generates motion events
             // of its own. Those can still be in flight when focus comes back
             // here, so resume from the park point: the first local delta is then
@@ -498,9 +542,16 @@ fn current_keys() -> [u8; 6] {
     HELD.lock().map(|h| *h).unwrap_or([0u8; 6])
 }
 
+/// Outbound HID report sent from the event tap callback to the dedicated writer
+/// thread so the tap callback never blocks on serial or BLE I/O.
+enum Outbound {
+    Mouse([u8; MouseState::WIRE_LEN]),
+    Key([u8; KeyState::WIRE_LEN]),
+}
+
 /// What the callback needs, behind the `user_info` pointer the tap carries.
 struct Tap {
-    link: Arc<Mutex<Dongle>>,
+    tx: mpsc::SyncSender<Outbound>,
 }
 
 /// Opaque handle keeping capture alive. Dropping it stops input capture.
@@ -582,7 +633,22 @@ fn create_tap(link: Arc<Mutex<Dongle>>) -> Result<CaptureHandle> {
         .copied()
         .chain(ev::GESTURE_FIRST..=ev::GESTURE_LAST)
         .fold(0u64, |m, t| m | (1u64 << t));
-    let ctx = Box::into_raw(Box::new(Tap { link }));
+    let (tx, rx) = mpsc::sync_channel::<Outbound>(256);
+    std::thread::Builder::new()
+        .name("scurry-capture-tx".into())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let Ok(mut l) = link.lock() else {
+                    continue;
+                };
+                let _ = match msg {
+                    Outbound::Mouse(buf) => l.send(kind::MOUSE, &buf),
+                    Outbound::Key(buf) => l.send(kind::KEY, &buf),
+                };
+            }
+        })
+        .context("spawning capture sender thread")?;
+    let ctx = Box::into_raw(Box::new(Tap { tx }));
 
     let port = unsafe {
         CGEventTapCreate(
@@ -698,9 +764,7 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
                 modifiers: modifiers_from(flags(event)),
                 keys: current_keys(),
             };
-            if let Ok(mut l) = tap.link.lock() {
-                let _ = l.send(kind::KEY, &ks.encode());
-            }
+            let _ = tap.tx.try_send(Outbound::Key(ks.encode()));
         }
         hold_cursor();
         return false; // typing belongs to the other machine
@@ -737,7 +801,7 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
             device
         } else {
             let loc = location(event);
-            let now = (loc.x as i32, loc.y as i32);
+            let now = (loc.x.floor() as i32, loc.y.floor() as i32);
             let prev = (
                 LAST_X.load(Ordering::Relaxed),
                 LAST_Y.load(Ordering::Relaxed),
@@ -761,12 +825,10 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
     }
     state.buttons = BUTTONS.load(Ordering::Relaxed);
 
-    // Held only for the write. The control socket wants this lock too, and
-    // blocking a tray query behind pointer motion would make the settings
-    // window feel stuck.
-    if let Ok(mut l) = tap.link.lock() {
-        let _ = l.send(kind::MOUSE, &state.encode());
-    }
+    // Never block the event tap callback on serial or BLE I/O; dropping an
+    // update when the bounded queue is full is far better than triggering
+    // TAP_DISABLED_BY_TIMEOUT.
+    let _ = tap.tx.try_send(Outbound::Mouse(state.encode()));
 
     if remote {
         hold_cursor(); // re-assert; see hold_cursor()
