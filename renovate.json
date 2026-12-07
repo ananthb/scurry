@@ -1,8 +1,18 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
   "automerge": false,
   "platformAutomerge": false,
   "separateMinorPatch": true,
+  "schedule": ["before 6am on Monday"],
+  "prConcurrentLimit": 4,
+  "nix": {
+    "enabled": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on Monday"]
+  },
   "packageRules": [
     {
       "description": "Automerge stable patches for allowlisted dependencies after CI",
@@ -13,6 +23,21 @@
       "matchUpdateTypes": ["patch"],
       "minimumReleaseAge": "7 days",
       "automerge": true
+    },
+    {
+      "groupName": "rust dependencies",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "excludePackageNames": ["anyhow", "open", "serde", "serde_json"]
+    },
+    {
+      "groupName": "github-actions",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"]
+    },
+    {
+      "groupName": "nix flake inputs",
+      "matchManagers": ["nix"]
     }
   ]
 }

@@ -10,8 +10,8 @@ members = [
 # be built for the host by a bare `cargo build`.
 exclude = ["crates/scurry-ffi"]
 
-# Firmware lives in its own workspace under firmware/: it is no_std, targets
-# riscv32imc (dongle) and xtensa (node), and must not inherit host dev-deps.
+# The ESP32-C3 dongle firmware lives under firmware/dongle/ (ESP-IDF C project)
+# and invokes cargo to build crates/scurry-ffi as a no_std riscv32imc staticlib.
 
 [workspace.package]
 version = "0.1.0"

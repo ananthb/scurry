@@ -15,19 +15,24 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # A tag that disagrees with Cargo.toml produces a release whose binaries
       # report a different version than the tag, which is confusing forever
       # after. Fail before anything is published.
-      - name: Tag matches workspace version
+      - name: Tag matches workspace and scurry-ffi versions
         run: |
           tag_ver="${GITHUB_REF_NAME#v}"
           ws_ver=$(awk -F\" '/^\[workspace\.package\]/{f=1} f && /^version *=/ {print $2; exit}' Cargo.toml)
+          ffi_ver=$(awk -F\" '/^\[package\]/{f=1} f && /^version *=/ {print $2; exit}' crates/scurry-ffi/Cargo.toml)
           if [[ "$tag_ver" != "$ws_ver" ]]; then
             echo "::error::tag $GITHUB_REF_NAME (=$tag_ver) does not match Cargo.toml version $ws_ver"
             exit 1
           fi
-          echo "Tag $GITHUB_REF_NAME matches Cargo.toml version $ws_ver"
+          if [[ "$tag_ver" != "$ffi_ver" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME (=$tag_ver) does not match crates/scurry-ffi/Cargo.toml version $ffi_ver"
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Cargo.toml ($ws_ver) and crates/scurry-ffi/Cargo.toml ($ffi_ver)"
 
   linux:
     needs: check-version
@@ -45,18 +50,8 @@ jobs:
             appimage-arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          # crates.io 403s any User-Agent starting with "curl/", and nixpkgs'
-          # fetchurl sends "curl/<ver> Nixpkgs/<ver>". NIX_CURL_FLAGS is appended
-          # after that flag so the later -A wins; the short form is joined to its
-          # value because impure-env splits on spaces. Without this, any crate not
-          # already in the cache fails to download.
-          extra-conf: |
-            extra-experimental-features = configurable-impure-env
-            impure-env = NIX_CURL_FLAGS=-ANixpkgs
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nix
 
       - name: Build tarball
         run: |
@@ -79,7 +74,7 @@ jobs:
           cp -L "$(readlink result-appimage)" \
             "dist/scurry-tray-${{ matrix.appimage-arch }}.AppImage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
           path: dist/
@@ -94,23 +89,10 @@ jobs:
           - runner: macos-latest
             arch: arm64
             system: aarch64-darwin
-          - runner: macos-13
-            arch: amd64
-            system: x86_64-darwin
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          # crates.io 403s any User-Agent starting with "curl/", and nixpkgs'
-          # fetchurl sends "curl/<ver> Nixpkgs/<ver>". NIX_CURL_FLAGS is appended
-          # after that flag so the later -A wins; the short form is joined to its
-          # value because impure-env splits on spaces. Without this, any crate not
-          # already in the cache fails to download.
-          extra-conf: |
-            extra-experimental-features = configurable-impure-env
-            impure-env = NIX_CURL_FLAGS=-ANixpkgs
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nix
 
       # The derivation rewrites /nix/store dylib paths and then fails the build
       # if any survive, so a DMG that would not open on a stock Mac never
@@ -121,7 +103,7 @@ jobs:
           mkdir -p dist
           cp -L "$(readlink result-dmg)" "dist/scurry-macos-${{ matrix.arch }}.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
           path: dist/
@@ -131,7 +113,7 @@ jobs:
     needs: check-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The firmware reports its version from `git describe`, and that is
           # what the app compares a release against to decide whether the
@@ -139,17 +121,7 @@ jobs:
           # would stamp a bare commit hash and every dongle would look
           # permanently out of date.
           fetch-depth: 0
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          # crates.io 403s any User-Agent starting with "curl/", and nixpkgs'
-          # fetchurl sends "curl/<ver> Nixpkgs/<ver>". NIX_CURL_FLAGS is appended
-          # after that flag so the later -A wins; the short form is joined to its
-          # value because impure-env splits on spaces. Without this, any crate not
-          # already in the cache fails to download.
-          extra-conf: |
-            extra-experimental-features = configurable-impure-env
-            impure-env = NIX_CURL_FLAGS=-ANixpkgs
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: ./.github/actions/setup-nix
 
       # Two images. The app image is what an update installs: it goes into the
       # inactive slot and nothing else is touched. The factory image is
@@ -167,7 +139,7 @@ jobs:
           cp firmware/dongle/build/hidd_demos.bin dist/scurry-dongle-esp32c3.bin
           ls -l dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firmware
           path: dist/
@@ -182,8 +154,8 @@ jobs:
       # certificate, so there is no private key to store or rotate.
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -194,7 +166,7 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@v4
 
       # Only SHA256SUMS is signed. Verifying one signature and then checking
       # the manifest covers every artifact, which is cheaper for us and simpler
@@ -207,7 +179,7 @@ jobs:
             --output-certificate SHA256SUMS.pem \
             SHA256SUMS
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           generate_release_notes: true
@@ -215,14 +187,16 @@ jobs:
           body: |
             ## Install
 
-            **macOS** — open the DMG, drag `scurry.app` to Applications, then run
-            `Install Daemon.command` from the DMG to register the LaunchAgent.
-            Grant Accessibility permission when asked: without it the pointer
+            **macOS** — open the DMG, drag `scurry.app` to Applications, and
+            open it. Register the login item from the tray menu if desired, and
+            grant Accessibility permission when asked: without it the pointer
             cannot be captured.
 
-            **Linux** — the AppImage runs the tray directly. The tarball also
-            carries the systemd user unit, the desktop entry, and a udev rule
-            granting access to the dongle without adding yourself to `dialout`.
+            **Linux** — `.deb` and `.rpm` install `scurry-ctl`, `scurry-tray`,
+            the desktop entry, and a udev rule granting access to the dongle
+            without adding yourself to `dialout`. The tarball carries the same
+            files for manual installation, and the AppImage runs the tray
+            without installing anything.
 
             **Dongle firmware** — `scurry-dongle-esp32c3.bin`. You do not need
             to download it: the tray offers the update when it sees the dongle
@@ -235,10 +209,6 @@ jobs:
             has never run scurry. The tray offers it when it sees an
             unprovisioned board, and `scurry-ctl provision` fetches it. Flashing
             it erases the board.
-
-            **Linux** — `.deb` and `.rpm` install the binaries, the desktop
-            entry, and a udev rule granting access to the dongle. The AppImage
-            runs the tray without installing anything.
 
             ## Verifying
 

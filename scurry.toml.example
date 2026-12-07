@@ -43,3 +43,17 @@ x = 1512
 y = -129
 width = 1280
 height = 1240
+
+# Optional per-target input translation. Omit the whole block to pass input
+# through unchanged.
+[screen.input]
+# "identity" (default) or "swap-gui-ctrl" (send Ctrl where macOS sends Cmd).
+modifiers = "swap-gui-ctrl"
+# Pointer speed as a percentage (100 is unchanged; must be > 0).
+# mouse_scale = 150
+# Reverse scroll wheel direction for targets that disagree with the controller.
+# natural_scroll = true
+# Flip pointer axes or swap primary/secondary mouse buttons.
+# invert_x = false
+# invert_y = false
+# swap_buttons = false
