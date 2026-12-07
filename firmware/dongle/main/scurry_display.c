@@ -405,8 +405,11 @@ static void screen_links(const scurry_display_state_t *st)
        header; a third does not, and everything drops to single size. */
     int scale = st->links <= 2 ? 2 : 1;
     int line_h = 7 * scale;
-    /* One row of gap is the underline's; the rest keeps it off the next line. */
-    int gap = scale == 2 ? 3 : 2;
+    /* One row of gap is the underline's; the rest keeps it off the next line.
+       With four rows at 7px each (28px) plus 1px for the bottom row's
+       underline inside the 32px below the header, only a 1px gap fits:
+       8 + 4*7 + 3*1 + 1 = 40. */
+    int gap = scale == 2 ? 3 : (st->links >= 4 ? 1 : 2);
     int block = st->links * line_h + (st->links - 1) * gap;
     int y = top + (avail - block) / 2;
     if (y < top) {
@@ -814,6 +817,10 @@ bool scurry_display_start(scurry_display_poll_t poll)
         if (disp_cmd1(DISP_INIT[i]) != ESP_OK) {
             ESP_LOGE(TAG, "panel rejected init byte %u (0x%02X)",
                      (unsigned)i, DISP_INIT[i]);
+            i2c_master_bus_rm_device(s_dev);
+            s_dev = NULL;
+            i2c_del_master_bus(s_bus);
+            s_bus = NULL;
             return false;
         }
     }

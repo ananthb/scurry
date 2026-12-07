@@ -52,10 +52,17 @@ bool scurry_ota_pending_verify(void);
  * previous one in reserve. Idempotent. */
 void scurry_ota_mark_valid(void);
 
+/* Callback reporting whether core subsystems (USB/BLE/HID) came up cleanly. */
+typedef bool (*scurry_ota_health_cb_t)(void);
+
 /* Start the timer that will call scurry_ota_mark_valid() once the firmware has
- * stayed up long enough to be worth keeping. Called once, at the end of
- * startup. */
-void scurry_ota_start_self_check(void);
+ * stayed up long enough to be worth keeping and is_healthy() returns true.
+ * Called once, at the end of startup. */
+void scurry_ota_start_self_check(scurry_ota_health_cb_t is_healthy);
+
+/* Periodic housekeeping called from the reader task: aborts stalled receives
+ * and clears transient failure states so the display does not stay stuck. */
+void scurry_ota_tick(void);
 
 /* The transfer. Each returns a scurry-proto ack code: 0 is OK. */
 uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32]);
