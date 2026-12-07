@@ -21,44 +21,56 @@ jobs:
             system: aarch64-darwin
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nix
         with:
-          # crates.io 403s any User-Agent starting with "curl/", and nixpkgs'
-          # fetchurl sends "curl/<ver> Nixpkgs/<ver>". NIX_CURL_FLAGS is appended
-          # after that flag so the later -A wins; the short form is joined to its
-          # value because impure-env splits on spaces. Without this, any crate not
-          # already in the cache fails to download.
-          extra-conf: |
-            extra-experimental-features = configurable-impure-env
-            impure-env = NIX_CURL_FLAGS=-ANixpkgs
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      # Runs clippy with -D warnings and the whole test suite. Both platforms,
-      # because the capture layer is per-platform and only compiles on one of
-      # them at a time.
-      - run: nix build .#checks.${{ matrix.system }}.workspace -L
+          use-magic-cache: "false"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ matrix.system }}-cargo-${{ hashFiles('Cargo.lock', 'flake.lock') }}
+          restore-keys: |
+            ${{ matrix.system }}-cargo-
+      # Runs rustfmt, clippy with -D warnings, and the whole test suite. Both
+      # platforms, because the capture layer is per-platform and only compiles
+      # on one of them at a time.
+      - name: Format, clippy, and test workspace
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+          '
+      - name: Check flake evaluation
+        if: matrix.runner == 'ubuntu-latest'
+        run: nix flake check --no-build
 
   firmware:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nix
         with:
-          # crates.io 403s any User-Agent starting with "curl/", and nixpkgs'
-          # fetchurl sends "curl/<ver> Nixpkgs/<ver>". NIX_CURL_FLAGS is appended
-          # after that flag so the later -A wins; the short form is joined to its
-          # value because impure-env splits on spaces. Without this, any crate not
-          # already in the cache fails to download.
-          extra-conf: |
-            extra-experimental-features = configurable-impure-env
-            impure-env = NIX_CURL_FLAGS=-ANixpkgs
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+          use-magic-cache: "true"
+      - uses: actions/cache@v6
+        with:
+          path: crates/scurry-ffi/target
+          key: ${{ runner.os }}-scurry-ffi-${{ hashFiles('crates/scurry-ffi/Cargo.lock', 'crates/scurry-layout/src/**', 'crates/scurry-ffi/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-scurry-ffi-
       # The firmware links a Rust staticlib built for riscv32imc; building it
       # here catches ABI or toolchain drift that the host tests cannot see.
-      - name: Build dongle firmware
+      - name: Lint scurry-ffi and build dongle firmware
         run: |
-          nix develop .#esp --command bash -c '
+          nix develop .#esp --command bash -euo pipefail -c '
+            cargo fmt --manifest-path crates/scurry-ffi/Cargo.toml -- --check
+            cargo clippy --manifest-path crates/scurry-ffi/Cargo.toml --target riscv32imc-unknown-none-elf -- -D warnings
             cd firmware/dongle
             idf.py set-target esp32c3
             idf.py build
+            idf.py merge-bin -o build/scurry-dongle-esp32c3-factory.bin
           '

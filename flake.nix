@@ -42,7 +42,8 @@
       homeManagerModules.scurry = self.homeManagerModules.default;
     }
     //
-    flake-utils.lib.eachDefaultSystem (system:
+    # nixpkgs-unstable (26.11) dropped x86_64-darwin.
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
       let
         pkgs = import nixpkgs {
           inherit system;
@@ -53,18 +54,34 @@
         # Single source of truth so the flake cannot drift from a version bump.
         cargoVersion = (lib.importTOML ./Cargo.toml).workspace.package.version;
 
-        # Nightly, for the firmware only: its std target riscv32imc-esp-espidf
-        # is tier 3, so rustc knows the target spec but ships no std for it and
-        # it must be built from source with -Zbuild-std.
-        rustToolchain = pkgs.rust-bin.nightly.latest.default.override {
-          extensions = [ "rust-src" "rust-analyzer" "clippy" "rustfmt" ];
+        # Stable for everything, including the firmware's no_std staticlib:
+        # riscv32imc-unknown-none-elf is Tier 2 on stable.
+        hostToolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [ "clippy" "rustfmt" ];
+        };
+
+        devToolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [ "clippy" "rustfmt" "rust-src" "rust-analyzer" ];
           targets = [ "riscv32imc-unknown-none-elf" ];
         };
 
-        # Stable for everything shipped. Release binaries have no reason to ride
-        # on nightly just because the firmware does.
-        hostToolchain = pkgs.rust-bin.stable.latest.default.override {
-          extensions = [ "clippy" "rustfmt" "rust-src" ];
+        # Only files that affect the host Rust workspace build and tests, so
+        # edits to firmware, docs, or CI workflows do not invalidate the Nix
+        # derivations.
+        rustSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./rustfmt.toml
+            ./crates/scurry-proto
+            ./crates/scurry-layout
+            ./crates/scurry-ctl
+            ./binaries
+            ./doc/protocol.md
+            ./packaging/scurry-tray.desktop
+            ./assets/tray.png
+          ];
         };
 
         # buildRustPackage otherwise uses nixpkgs' own rustc and cargo, which do
@@ -110,7 +127,7 @@
         mkScurry = { pname, cargoBuildFlags }: hostRustPlatform.buildRustPackage {
           inherit pname cargoBuildFlags nativeBuildInputs buildInputs;
           version = cargoVersion;
-          src = ./.;
+          src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
           # The workspace's tests are run by `nix flake check`; building the
           # release artifacts twice over is wasted CI minutes.
@@ -256,8 +273,8 @@
 
               cp -rL "${scurry-tray}/Applications/scurry.app" staging/
               chmod -R u+w staging/
-              # The daemon ships inside the bundle so the launchd plist has a
-              # stable path to point at, and so there is one thing to drag.
+              # Ship scurry-ctl alongside scurry-tray inside the app bundle so
+              # there is a single item to drag into /Applications.
               cp ${scurry-ctl}/bin/scurry-ctl "staging/scurry.app/Contents/MacOS/"
 
               for bin in staging/scurry.app/Contents/MacOS/scurry-tray \
@@ -285,9 +302,6 @@
                 fi
               done
 
-              # Destinations are named explicitly: `cp \''${./x} dir/` keeps the
-              # store hash in the filename, and Install Daemon.command looks the
-              # plist up by name.
               # Nothing else ships. The app registers its own login item from the
               # menu and prompts for Accessibility with the system's own dialog,
               # so there is no installer script and nothing for the user to read:
@@ -316,10 +330,13 @@
         checks.workspace = hostRustPlatform.buildRustPackage {
           pname = "scurry-checks";
           version = cargoVersion;
-          src = ./.;
+          src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
           inherit nativeBuildInputs buildInputs;
-          buildPhase = "cargo clippy --workspace --all-targets -- -D warnings";
+          buildPhase = ''
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+          '';
           checkPhase = "cargo test --workspace";
           installPhase = "touch $out";
         };
@@ -327,7 +344,7 @@
         devShells = {
           default = pkgs.mkShell {
             inherit nativeBuildInputs;
-            buildInputs = buildInputs ++ [ rustToolchain pkgs.espflash pkgs.esptool ];
+            buildInputs = buildInputs ++ [ devToolchain pkgs.espflash pkgs.esptool ];
             # eframe dlopens libGL and the Wayland/X11 client libraries at
             # runtime rather than linking them, so they must be on the loader
             # path even though the build succeeded without them.
@@ -344,7 +361,7 @@
               pkgs.espflash
               # The firmware build shells out to cargo to compile the Rust
               # layout engine for riscv32imc.
-              rustToolchain
+              devToolchain
             ];
           };
         };

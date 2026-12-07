@@ -1,83 +1,42 @@
-| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-H2 | ESP32-S3 |
-| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | -------- |
+# scurry dongle firmware (ESP32-C3)
 
-# ESP-IDF BLE HID Example
+ESP-IDF C firmware for the ESP32-C3 BLE HID dongle. It presents itself as a
+Bluetooth mouse and keyboard to up to four bonded targets concurrently,
+receives pointer/keyboard events and layout updates from `scurry-ctl` over USB
+CDC or a custom BLE GATT service, and links the `#![no_std]` Rust layout engine
+from `crates/scurry-ffi` (`riscv32imc-unknown-none-elf`).
 
-This example implement a BLE HID device profile related functions, in which the HID device has 4 Reports:
+## Hardware pinout
 
-1. Mouse
-2. Keyboard and LED
-3. Consumer Devices
-4. Vendor devices
+| Function | GPIO | Notes |
+|---|---|---|
+| OLED SDA | GPIO5 | Optional 0.42" SSD1306 72x40 I2C OLED at `0x3C` (400 kHz); runs headless if absent |
+| OLED SCL | GPIO6 | |
+| Status LED | GPIO8 | Active-low; blinks during pairing window, solid when >= 1 target is connected |
+| Button | GPIO9 | Active-low (`BOOT`); 1 press toggles OLED screen, 2 presses shows BT address, 3 presses opens pairing window |
 
-Users can choose different reports according to their own application scenarios.
-BLE HID profile inheritance and USB HID class.
+## Building
 
-## How to Use Example
+Enter the ESP-IDF development shell from the repository root:
 
-Before project configuration and build, be sure to set the correct chip target using:
-
-```bash
-idf.py set-target <chip_name>
+```sh
+nix develop .#esp
+cd firmware/dongle
+idf.py set-target esp32c3
+idf.py build
 ```
 
-### Hardware Required
+This produces the OTA app image at `build/hidd_demos.bin`.
 
-* A development board with ESP32/ESP32-C3/ESP32-H2/ESP32-C2/ESP32-S3 SoC (e.g., ESP32-DevKitC, ESP-WROVER-KIT, etc.)
-* A USB cable for Power supply and programming
+To produce a single merged factory image (bootloader, partition table, otadata,
+and app) for provisioning a blank board:
 
-See [Development Boards](https://www.espressif.com/en/products/devkits) for more information about it.
-
-### Configure the Project
-
-* `ble_hidd_demo_main.c`
-This file is the demo to show how to used the HID(you can used it to connected to the smart phone act as the consumer device then can used the button to
-volume++ or volume-- etc., or connected to the Windows 10 PC act as a keyboard or mouse)
-
-* `hidd_le_prf_int.h`
-This header file includes some HID profile related definitions.
-
-* `esp_hidd_prf_api.h` & `esp_hidd_prf_api.c`
-These files contains the the api of the HID profile
-When you used the HID profile, you just need to added the esp_hidd_prf_api.h includes file and send the HID data used the function defined in the esp_hidd_prf_api.c file.
-
-* `hid_dev.h & hid_dev.c`
-These file define the HID spec related definitions
-
-* `hid_device_le_prf.c`
-This file is the HID profile definition file, it include the main function of the HID profile.
-It mainly includes how to create HID service. If you send and receive HID data and convert the data to keyboard keys,
-the mouse and consumer values are forwarded to the application.
-
-### Build and Flash
-
-Run `idf.py -p PORT flash monitor` to build, flash and monitor the project.
-
-(To exit the serial monitor, type ``Ctrl-]``.)
-
-See the [Getting Started Guide](https://idf.espressif.com/) for full steps to configure and use ESP-IDF to build projects.
-
-## Example Output
-
-```
-I (0) cpu_start: Starting scheduler on APP CPU.
-I (584) BTDM_INIT: BT controller compile version [1342a48]
-I (584) system_api: Base MAC address is not set
-I (584) system_api: read default base MAC address from EFUSE
-I (594) phy_init: phy_version 4670,719f9f6,Feb 18 2021,17:07:07
-I (1024) HID_LE_PRF: esp_hidd_prf_cb_hdl(), start added the hid service to the stack database. incl_handle = 40
-I (1034) HID_LE_PRF: hid svc handle = 2d
-I (5964) HID_LE_PRF: HID connection establish, conn_id = 0
-I (5964) HID_DEMO: ESP_HIDD_EVENT_BLE_CONNECT
-I (6744) HID_DEMO: remote BD_ADDR: 7767f4abe386
-I (6744) HID_DEMO: address type = 1
-I (6744) HID_DEMO: pair status = success
-I (8024) HID_DEMO: Send the volume
-I (16024) HID_DEMO: Send the volume
-I (24024) HID_DEMO: Send the volume
-I (27784) HID_DEMO: ESP_HIDD_EVENT_BLE_DISCONNECT
+```sh
+idf.py merge-bin -o build/scurry-dongle-esp32c3-factory.bin
 ```
 
-## Troubleshooting
+## Flashing
 
-For any technical queries, please open an [issue](https://github.com/espressif/esp-idf/issues) on GitHub. We will get back to you soon.
+- **Blank board**: `scurry-ctl provision --file build/scurry-dongle-esp32c3-factory.bin`
+  (or `idf.py -p <port> flash`).
+- **Running dongle (OTA over USB or BLE)**: `scurry-ctl flash --file build/hidd_demos.bin`.

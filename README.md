@@ -75,7 +75,9 @@ no disconnect when the second arrived. See `doc/experiments/001-concurrent-bonde
 therefore a choice of `conn_id`, not a reconnect, and the dongle role needs no
 S3.
 
-Latency remains unmeasured, and that is the design's known weak point.
+Control-path latency has since been measured: 0.3ms median over USB CDC, and
+16.8ms median / 30.4ms p90 over the wireless BLE link (see
+`doc/experiments/003-link-latency.md`).
 
 ## Hardware
 
@@ -168,7 +170,10 @@ losing the mouse over a missing screen would be a poor trade for a status
 readout.
 
 Fitted, it is 72x40: twelve characters by five lines, or six at double size.
-Two screens alternate every fifteen seconds.
+Which of the two normal screens is shown follows the dongle's state: identity
+while idle, links once at least one target is connected. Pressing the button
+once switches to the other screen and holds it there until pressed again or a
+target connects or disconnects.
 
 The first is the dongle's name. "Scurry" is on every board ever built and the
 four characters after it are the whole answer to "which one is this", so the
@@ -190,7 +195,7 @@ stacked.
 The button is counted rather than held, so it carries all of this by press
 count, ordered by consequence: one flips between the two screens, two summons
 the Bluetooth address, three opens the pairing window. A pairing window or an
-update in progress preempts the rotation, because those are the two states
+update in progress preempts the normal screen, because those are the two states
 where somebody needs to be told something rather than shown it.
 
 The screen earns its place twice over. The pairing window used to be invisible:
@@ -237,19 +242,26 @@ the right numbers from.
 
 - `crates/scurry-proto` — the wire format. Zero dependencies, `no_std`, shared
   by the controller and the firmware so the format cannot drift between them.
-- `crates/scurry-ctl` — the controller daemon.
-- `firmware/dongle` — ESP32-C3 firmware. A separate workspace: it cross-compiles
-  with `build-std` and must not inherit the host workspace's dependencies.
+- `crates/scurry-layout` — virtual desktop geometry and edge-crossing logic
+  (`no_std`).
+- `crates/scurry-ffi` — standalone `no_std` C ABI staticlib wrapping
+  `scurry-proto` and `scurry-layout` for `riscv32imc-unknown-none-elf`.
+- `crates/scurry-ctl` — the controller daemon and CLI.
+- `binaries/scurry-tray` — desktop system tray application and GUI.
+- `firmware/dongle` — ESP32-C3 ESP-IDF C firmware linking `crates/scurry-ffi`.
+- `packaging/` — macOS `Info.plist`, Linux `.desktop` entry, and udev rules.
+- `nix/` — Home Manager module for running scurry.
 
 ## Build
 
 ```sh
 nix develop
-cargo test          # host crates
+cargo test --workspace   # host crates
 
-# Firmware. esp-idf-sys fetches and builds ESP-IDF into .embuild on first run,
-# which takes a while. ldproxy is not packaged in nixpkgs.
-cargo install ldproxy --root .cargo-tools
-export PATH="$PWD/.cargo-tools/bin:$PATH"
-cd firmware/dongle && cargo build
+# Firmware (ESP-IDF + riscv32 toolchain)
+nix develop .#esp --command bash -c '
+  cd firmware/dongle
+  idf.py set-target esp32c3
+  idf.py build
+'
 ```
