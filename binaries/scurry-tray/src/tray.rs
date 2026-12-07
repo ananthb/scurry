@@ -214,22 +214,16 @@ impl App {
         let cable_available = self.wireless && Dongle::autodetect().is_ok();
 
         match decide_attach(self.link.is_some(), self.link_failed, cable_available) {
-            Attach::Hold => {}
-            Attach::Reopen => {
-                self.reopen();
-                return;
+            Attach::Hold => {
+                // Attached and healthy. Capture may still be waiting on Accessibility,
+                // so keep trying: granting it takes effect on a later poll rather than
+                // needing the app to be restarted.
+                #[cfg(target_os = "macos")]
+                self.try_start_capture();
             }
-            Attach::Open => {
-                self.open();
-                return;
-            }
+            Attach::Reopen => self.reopen(),
+            Attach::Open => self.open(),
         }
-
-        // Attached and healthy. Capture may still be waiting on Accessibility,
-        // so keep trying: granting it takes effect on a later poll rather than
-        // needing the app to be restarted.
-        #[cfg(target_os = "macos")]
-        self.try_start_capture();
     }
 
     /// Produce a link, preferring the cable.
