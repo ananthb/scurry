@@ -32,7 +32,11 @@ mod tests {
     ///   cargo run -p scurry-tray -- --print-desktop-entry > packaging/scurry-tray.desktop
     #[test]
     fn committed_desktop_entry_is_current() {
-        assert_eq!(desktop_entry(), COMMITTED, "packaging/scurry-tray.desktop is stale");
+        assert_eq!(
+            desktop_entry(),
+            COMMITTED,
+            "packaging/scurry-tray.desktop is stale"
+        );
     }
 
     #[test]

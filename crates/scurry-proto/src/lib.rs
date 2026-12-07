@@ -263,7 +263,10 @@ pub struct Identity {
 
 impl Default for Identity {
     fn default() -> Self {
-        Self { name: [0u8; NAME_LEN], mac: [0u8; 6] }
+        Self {
+            name: [0u8; NAME_LEN],
+            mac: [0u8; 6],
+        }
     }
 }
 
@@ -303,7 +306,11 @@ impl Identity {
     /// allocates and this crate is also built no_std for the firmware.
     #[cfg(feature = "std")]
     pub fn mac_str(&self) -> String {
-        self.mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+        self.mac
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")
     }
 }
 
@@ -546,7 +553,7 @@ impl InputProfile {
     pub const fn swap_gui_ctrl() -> Self {
         let mut p = Self::identity();
         p.mod_map[3] = modifier::LCTRL; // host LGui  -> target LCtrl
-        p.mod_map[0] = modifier::LGUI;  // host LCtrl -> target LGui
+        p.mod_map[0] = modifier::LGUI; // host LCtrl -> target LGui
         p.mod_map[7] = modifier::RCTRL;
         p.mod_map[4] = modifier::RGUI;
         p
@@ -603,7 +610,11 @@ impl InputProfile {
         Some(Self {
             // A zero scale would freeze the pointer with no way to tell why, so
             // treat an unset or nonsensical value as unchanged.
-            mouse_scale_pct: if mouse_scale_pct == 0 { 100 } else { mouse_scale_pct },
+            mouse_scale_pct: if mouse_scale_pct == 0 {
+                100
+            } else {
+                mouse_scale_pct
+            },
             mouse_flags: b[2],
             mod_map,
         })
@@ -696,7 +707,16 @@ impl ScreenWire {
         let src = name.as_bytes();
         let n = core::cmp::min(src.len(), NAME_LEN);
         buf[..n].copy_from_slice(&src[..n]);
-        Self { node, name: buf, x, y, width, height, bda, profile: InputProfile::identity() }
+        Self {
+            node,
+            name: buf,
+            x,
+            y,
+            width,
+            height,
+            bda,
+            profile: InputProfile::identity(),
+        }
     }
 
     /// True when this screen names a specific machine rather than whichever
@@ -734,7 +754,10 @@ impl KeyState {
         }
         let mut keys = [0u8; 6];
         keys.copy_from_slice(&b[2..8]);
-        Some(Self { modifiers: b[0], keys })
+        Some(Self {
+            modifiers: b[0],
+            keys,
+        })
     }
 }
 
@@ -763,7 +786,11 @@ impl SlotStatus {
         }
         let mut bda = [0u8; 6];
         bda.copy_from_slice(&b[2..8]);
-        Some(Self { slot: b[0], connected: b[1] != 0, bda })
+        Some(Self {
+            slot: b[0],
+            connected: b[1] != 0,
+            bda,
+        })
     }
 }
 
@@ -884,7 +911,9 @@ pub enum DecodeError {
     /// Fewer than [`HEADER_LEN`] bytes available.
     Truncated,
     BadMagic,
-    VersionMismatch { got: u8 },
+    VersionMismatch {
+        got: u8,
+    },
     /// Payload length exceeds [`MAX_PAYLOAD`]; refuse rather than try to buffer.
     Oversized(u16),
 }
@@ -914,7 +943,11 @@ impl Header {
         if len as usize > MAX_PAYLOAD {
             return Err(DecodeError::Oversized(len));
         }
-        Ok(Header { kind: b[2], seq: u16::from_le_bytes([b[4], b[5]]), len })
+        Ok(Header {
+            kind: b[2],
+            seq: u16::from_le_bytes([b[4], b[5]]),
+            len,
+        })
     }
 }
 
@@ -941,7 +974,10 @@ pub const SEQ_RESYNC_AFTER: u8 = 8;
 
 impl SeqGate {
     pub fn new() -> Self {
-        Self { last: None, rejected: 0 }
+        Self {
+            last: None,
+            rejected: 0,
+        }
     }
 
     pub fn accept(&mut self, seq: u16) -> bool {
@@ -984,7 +1020,14 @@ mod tests {
     fn header_roundtrips() {
         let h = Header::encode(kind::MOUSE, 1234, 8);
         let got = Header::decode(&h).unwrap();
-        assert_eq!(got, Header { kind: kind::MOUSE, seq: 1234, len: 8 });
+        assert_eq!(
+            got,
+            Header {
+                kind: kind::MOUSE,
+                seq: 1234,
+                len: 8
+            }
+        );
     }
 
     #[test]
@@ -1003,8 +1046,15 @@ mod tests {
 
     #[test]
     fn pinned_screen_roundtrips() {
-        let s = ScreenWire::pinned(2, "chromebook", 1512, 131, 1280, 720,
-                                   [0xf0, 0x68, 0xe3, 0xe5, 0xd1, 0xb1]);
+        let s = ScreenWire::pinned(
+            2,
+            "chromebook",
+            1512,
+            131,
+            1280,
+            720,
+            [0xf0, 0x68, 0xe3, 0xe5, 0xd1, 0xb1],
+        );
         let mut buf = [0u8; SCREEN_WIRE_LEN];
         s.encode_into(&mut buf);
         let got = ScreenWire::decode(&buf).unwrap();
@@ -1039,7 +1089,11 @@ mod tests {
 
     #[test]
     fn slot_status_roundtrips() {
-        let s = SlotStatus { slot: 2, connected: true, bda: [1, 2, 3, 4, 5, 6] };
+        let s = SlotStatus {
+            slot: 2,
+            connected: true,
+            bda: [1, 2, 3, 4, 5, 6],
+        };
         let mut buf = [0u8; SlotStatus::WIRE_LEN];
         s.encode_into(&mut buf);
         assert_eq!(SlotStatus::decode(&buf).unwrap(), s);
@@ -1049,7 +1103,10 @@ mod tests {
     fn identity_roundtrips_and_splits_off_the_code() {
         let mut name = [0u8; NAME_LEN];
         name[.."Scurry M4K2".len()].copy_from_slice(b"Scurry M4K2");
-        let id = Identity { name, mac: [0x14, 0x63, 0x93, 0x90, 0x01, 0xd4] };
+        let id = Identity {
+            name,
+            mac: [0x14, 0x63, 0x93, 0x90, 0x01, 0xd4],
+        };
 
         let mut buf = [0u8; Identity::WIRE_LEN];
         id.encode_into(&mut buf);
@@ -1068,18 +1125,27 @@ mod tests {
 
         let mut name = [0u8; NAME_LEN];
         name[..7].copy_from_slice(b"unnamed");
-        let odd = Identity { name, ..Identity::default() };
+        let odd = Identity {
+            name,
+            ..Identity::default()
+        };
         assert_eq!(odd.code(), "unnamed");
     }
 
     #[test]
     fn rejects_foreign_and_oversized() {
         assert_eq!(Header::decode(&[]), Err(DecodeError::Truncated));
-        assert_eq!(Header::decode(&[0u8; HEADER_LEN]), Err(DecodeError::BadMagic));
+        assert_eq!(
+            Header::decode(&[0u8; HEADER_LEN]),
+            Err(DecodeError::BadMagic)
+        );
 
         let mut wrong = Header::encode(kind::PING, 0, 0);
         wrong[1] = 99;
-        assert_eq!(Header::decode(&wrong), Err(DecodeError::VersionMismatch { got: 99 }));
+        assert_eq!(
+            Header::decode(&wrong),
+            Err(DecodeError::VersionMismatch { got: 99 })
+        );
 
         // A hostile or corrupt length must be refused, not buffered: the dongle
         // has no allocator and a fixed reassembly buffer.
@@ -1116,7 +1182,10 @@ mod tests {
     fn the_cable_driving_is_distinct_from_nobody_driving() {
         // One flag could not tell them apart, and they are what a person is
         // actually asking about.
-        let cable = WirelessState { cable_driving: true, ..Default::default() };
+        let cable = WirelessState {
+            cable_driving: true,
+            ..Default::default()
+        };
         let mut buf = [0u8; 16];
         let n = cable.encode_into(&mut buf).unwrap();
         let got = WirelessState::decode(&buf[..n]).unwrap();
@@ -1200,7 +1269,10 @@ mod tests {
             "6..8    payload length (u16)".to_string(),
         ];
         for claim in &claims {
-            assert!(DOC.contains(claim), "doc/protocol.md no longer says {claim:?}");
+            assert!(
+                DOC.contains(claim),
+                "doc/protocol.md no longer says {claim:?}"
+            );
         }
         assert_eq!(HEADER_LEN, 8, "the documented header is 8 bytes");
     }
@@ -1214,9 +1286,15 @@ mod tests {
             assert!(k < 0x10, "hot-path kind {k:#x} must stay below 0x10");
         }
         for k in [
-            kind::GET_CONFIG, kind::CONFIG, kind::SET_CONFIG,
-            kind::GET_STATUS, kind::STATUS, kind::ACK,
-            kind::GET_WIRELESS, kind::WIRELESS, kind::SET_WIRELESS,
+            kind::GET_CONFIG,
+            kind::CONFIG,
+            kind::SET_CONFIG,
+            kind::GET_STATUS,
+            kind::STATUS,
+            kind::ACK,
+            kind::GET_WIRELESS,
+            kind::WIRELESS,
+            kind::SET_WIRELESS,
         ] {
             assert!(k >= 0x10, "control kind {k:#x} must be 0x10 or above");
         }
@@ -1263,7 +1341,10 @@ mod tests {
         let mut p = InputProfile::identity();
         p.mouse_flags = mouse_flag::INVERT_Y;
         let (_, y) = p.map_motion(0, i16::MIN);
-        assert!(y > 0, "inverting the largest negative delta must change sign");
+        assert!(
+            y > 0,
+            "inverting the largest negative delta must change sign"
+        );
     }
 
     #[test]
@@ -1289,7 +1370,10 @@ mod tests {
 
     #[test]
     fn key_state_roundtrips() {
-        let k = KeyState { modifiers: modifier::LSHIFT | modifier::LGUI, keys: [4, 5, 0, 0, 0, 0] };
+        let k = KeyState {
+            modifiers: modifier::LSHIFT | modifier::LGUI,
+            keys: [4, 5, 0, 0, 0, 0],
+        };
         assert_eq!(KeyState::decode(&k.encode()).unwrap(), k);
         // Byte 1 is the boot protocol's reserved field and must stay zero.
         assert_eq!(k.encode()[1], 0);

@@ -15,7 +15,11 @@ pub const LABEL: &str = "com.ananthb.scurry";
 #[cfg(target_os = "macos")]
 fn plist_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+    Some(
+        PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist")),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -54,7 +58,10 @@ pub fn set(enable: bool) -> Result<()> {
         let path = plist_path().context("no HOME to place a LaunchAgent in")?;
         if !enable {
             let _ = std::process::Command::new("launchctl")
-                .args(["bootout", &format!("gui/{}/{LABEL}", unsafe { libc::getuid() })])
+                .args([
+                    "bootout",
+                    &format!("gui/{}/{LABEL}", unsafe { libc::getuid() }),
+                ])
                 .status();
             if path.exists() {
                 std::fs::remove_file(&path).context("removing the LaunchAgent")?;

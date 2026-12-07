@@ -66,7 +66,10 @@ pub fn candidates() -> Result<Vec<Candidate>> {
             serialport::SerialPortType::UsbPort(info) => info.product.clone(),
             _ => None,
         };
-        out.push(Candidate { port: p.port_name, product });
+        out.push(Candidate {
+            port: p.port_name,
+            product,
+        });
     }
     Ok(out)
 }
@@ -136,11 +139,7 @@ impl ProgressCallbacks for Progress<'_> {
 /// BOOT, which works on a C3 whose USB Serial/JTAG is intact — that is, on any
 /// board that has not had its pins fused. One that will not enter the
 /// bootloader on its own still needs BOOT held and RST tapped.
-pub fn provision(
-    port: &str,
-    image: &[u8],
-    progress: &mut dyn FnMut(u32, u32),
-) -> Result<()> {
+pub fn provision(port: &str, image: &[u8], progress: &mut dyn FnMut(u32, u32)) -> Result<()> {
     check_factory_image(image)?;
 
     let serial = serialport::new(port, 115_200)
@@ -154,10 +153,13 @@ pub fn provision(
     let info = serialport::available_ports()
         .ok()
         .and_then(|ports| {
-            ports.into_iter().find(|p| p.port_name == port).and_then(|p| match p.port_type {
-                serialport::SerialPortType::UsbPort(info) => Some(info),
-                _ => None,
-            })
+            ports
+                .into_iter()
+                .find(|p| p.port_name == port)
+                .and_then(|p| match p.port_type {
+                    serialport::SerialPortType::UsbPort(info) => Some(info),
+                    _ => None,
+                })
         })
         .unwrap_or(serialport::UsbPortInfo {
             vid: 0,
@@ -179,7 +181,10 @@ pub fn provision(
         .map_err(|e| anyhow::anyhow!("{e}"))
         .with_context(|| format!("connecting to the board on {port}"))?;
 
-    let mut progress = Progress { total: image.len(), report: progress };
+    let mut progress = Progress {
+        total: image.len(),
+        report: progress,
+    };
     flasher
         .write_bin_to_flash(0, image, &mut progress)
         .map_err(|e| anyhow::anyhow!("{e}"))
@@ -201,7 +206,9 @@ mod tests {
 
     #[test]
     fn a_bare_app_image_is_refused() {
-        let err = check_factory_image(&image_with_app_desc_at(0)).unwrap_err().to_string();
+        let err = check_factory_image(&image_with_app_desc_at(0))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("bare app image"), "{err}");
     }
 

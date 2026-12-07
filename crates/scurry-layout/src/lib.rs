@@ -65,9 +65,20 @@ impl Screen {
     pub fn new(node: u8, name: &str, x: i32, y: i32, width: i32, height: i32) -> Self {
         let mut buf = [0u8; NAME_LEN];
         let src = name.as_bytes();
-        let n = if src.len() > NAME_LEN { NAME_LEN } else { src.len() };
+        let n = if src.len() > NAME_LEN {
+            NAME_LEN
+        } else {
+            src.len()
+        };
         buf[..n].copy_from_slice(&src[..n]);
-        Self { node, name: buf, x, y, width, height }
+        Self {
+            node,
+            name: buf,
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// The name, minus trailing padding. Invalid UTF-8 (only possible if a
@@ -317,7 +328,14 @@ impl Layout {
         self.current = local;
         self.x = px;
         self.y = py;
-        Some(Motion::Crossed { from, to: Screen::LOCAL, edge, ratio, x: px, y: py })
+        Some(Motion::Crossed {
+            from,
+            to: Screen::LOCAL,
+            edge,
+            ratio,
+            x: px,
+            y: py,
+        })
     }
 
     /// Apply relative motion and report whether the pointer changed screens.
@@ -328,7 +346,11 @@ impl Layout {
         if self.active().contains(nx, ny) {
             self.x = nx;
             self.y = ny;
-            return Motion::Stayed { node: from, x: nx, y: ny };
+            return Motion::Stayed {
+                node: from,
+                x: nx,
+                y: ny,
+            };
         }
 
         if let Some(idx) = self.screens[..self.count]
@@ -340,7 +362,11 @@ impl Layout {
             // diagonal flick into a corner picks the dominant axis instead of
             // an arbitrary one.
             let edge = if dx.abs() >= dy.abs() {
-                if dx > 0 { Edge::Left } else { Edge::Right }
+                if dx > 0 {
+                    Edge::Left
+                } else {
+                    Edge::Right
+                }
             } else if dy > 0 {
                 Edge::Top
             } else {
@@ -374,14 +400,25 @@ impl Layout {
             self.current = idx;
             self.x = px;
             self.y = py;
-            return Motion::Crossed { from, to: dest.node, edge, ratio, x: px, y: py };
+            return Motion::Crossed {
+                from,
+                to: dest.node,
+                edge,
+                ratio,
+                x: px,
+                y: py,
+            };
         }
 
         // Empty space: hold the pointer against the edge it ran into.
         let (cx, cy) = self.active().clamp(nx, ny);
         self.x = cx;
         self.y = cy;
-        Motion::Stayed { node: from, x: cx, y: cy }
+        Motion::Stayed {
+            node: from,
+            x: cx,
+            y: cy,
+        }
     }
 }
 
@@ -420,7 +457,14 @@ mod tests {
     #[test]
     fn motion_within_a_screen_does_not_hand_off() {
         let mut l = pair();
-        assert_eq!(l.advance(10, -20), Motion::Stayed { node: 0, x: 510, y: 480 });
+        assert_eq!(
+            l.advance(10, -20),
+            Motion::Stayed {
+                node: 0,
+                x: 510,
+                y: 480
+            }
+        );
         assert!(l.is_local());
     }
 
@@ -428,7 +472,9 @@ mod tests {
     fn crossing_right_lands_on_the_neighbours_left_edge() {
         let mut l = pair();
         match l.advance(600, 0) {
-            Motion::Crossed { from, to, edge, x, .. } => {
+            Motion::Crossed {
+                from, to, edge, x, ..
+            } => {
                 assert_eq!((from, to), (0, 1));
                 assert_eq!(edge, Edge::Left);
                 assert_eq!(x, 1000 + ARRIVAL_INSET, "arrives inset from the left edge");
@@ -491,7 +537,14 @@ mod tests {
     #[test]
     fn pointer_is_clamped_at_the_desktop_boundary() {
         let mut l = pair();
-        assert_eq!(l.advance(-9999, 0), Motion::Stayed { node: 0, x: 0, y: 500 });
+        assert_eq!(
+            l.advance(-9999, 0),
+            Motion::Stayed {
+                node: 0,
+                x: 0,
+                y: 500
+            }
+        );
         assert!(l.is_local(), "must not fall off the edge of the world");
     }
 
@@ -502,7 +555,14 @@ mod tests {
         // if the screen were not there.
         let mut l = pair();
         l.set_available(0); // nothing but the local screen
-        assert_eq!(l.advance(600, 0), Motion::Stayed { node: 0, x: 999, y: 500 });
+        assert_eq!(
+            l.advance(600, 0),
+            Motion::Stayed {
+                node: 0,
+                x: 999,
+                y: 500
+            }
+        );
         assert!(l.is_local());
 
         // And crosses again once that machine connects.
@@ -538,7 +598,10 @@ mod tests {
         l.set_available(0);
         l.home_if_stranded().unwrap();
         let (x, _) = l.position();
-        assert_eq!(x, 999, "must land against the right edge of the local screen");
+        assert_eq!(
+            x, 999,
+            "must land against the right edge of the local screen"
+        );
     }
 
     #[test]
@@ -548,7 +611,10 @@ mod tests {
         let mut l = pair();
         l.advance(600, 0);
         assert!(l.home_if_stranded().is_none());
-        assert!(!l.is_local(), "must not drag the pointer off a working screen");
+        assert!(
+            !l.is_local(),
+            "must not drag the pointer off a working screen"
+        );
     }
 
     #[test]
@@ -579,7 +645,14 @@ mod tests {
             screen(1, "far", 5000, 0, 1000, 1000),
         ])
         .unwrap();
-        assert_eq!(l.advance(2000, 0), Motion::Stayed { node: 0, x: 999, y: 500 });
+        assert_eq!(
+            l.advance(2000, 0),
+            Motion::Stayed {
+                node: 0,
+                x: 999,
+                y: 500
+            }
+        );
         assert!(l.is_local());
     }
 

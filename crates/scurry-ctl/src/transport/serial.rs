@@ -71,7 +71,10 @@ impl Serial {
 
     pub fn send(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_PAYLOAD {
-            bail!("payload of {} bytes exceeds the dongle's buffer", payload.len());
+            bail!(
+                "payload of {} bytes exceeds the dongle's buffer",
+                payload.len()
+            );
         }
         let out = encode(kind, self.seq, payload);
         self.seq = self.seq.wrapping_add(1);

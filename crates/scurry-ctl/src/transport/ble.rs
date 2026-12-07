@@ -91,7 +91,10 @@ impl Wireless {
         std::thread::Builder::new()
             .name("scurry-ble".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = ready_tx.send(Err(format!("starting the BLE runtime: {e}")));
@@ -113,7 +116,11 @@ impl Wireless {
             Ok(Ok(name)) => {
                 *shared.name.lock().unwrap() = name;
                 shared.alive.store(true, Ordering::Relaxed);
-                Ok(Self { shared, writes, seq: 0 })
+                Ok(Self {
+                    shared,
+                    writes,
+                    seq: 0,
+                })
             }
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the BLE thread did not report back"),
@@ -134,12 +141,19 @@ impl Wireless {
     }
 
     pub fn name(&self) -> String {
-        self.shared.name.lock().map(|n| n.clone()).unwrap_or_default()
+        self.shared
+            .name
+            .lock()
+            .map(|n| n.clone())
+            .unwrap_or_default()
     }
 
     pub fn send(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_PAYLOAD {
-            bail!("payload of {} bytes exceeds the dongle's buffer", payload.len());
+            bail!(
+                "payload of {} bytes exceeds the dongle's buffer",
+                payload.len()
+            );
         }
         if !self.shared.alive.load(Ordering::Relaxed) {
             bail!("the wireless link is down");
@@ -330,7 +344,9 @@ fn coalesce(frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 /// Scan until a dongle turns up, or `scan_for` elapses.
 async fn find(scan_for: Duration) -> Result<(Peripheral, String)> {
-    let manager = Manager::new().await.map_err(|e| anyhow!("starting Bluetooth: {e}"))?;
+    let manager = Manager::new()
+        .await
+        .map_err(|e| anyhow!("starting Bluetooth: {e}"))?;
     let adapter = manager
         .adapters()
         .await
@@ -375,8 +391,12 @@ async fn find(scan_for: Duration) -> Result<(Peripheral, String)> {
 
 async fn first_scurry(adapter: &btleplug::platform::Adapter) -> Option<(Peripheral, String)> {
     for p in adapter.peripherals().await.ok()? {
-        let Ok(Some(props)) = p.properties().await else { continue };
-        let Some(name) = props.local_name else { continue };
+        let Ok(Some(props)) = p.properties().await else {
+            continue;
+        };
+        let Some(name) = props.local_name else {
+            continue;
+        };
         // macOS decorates a bonded HID device's name, so match loosely rather
         // than on a prefix: it presents ours as "HID [Scurry 629X]".
         if name.contains(NAME_PREFIX) {
@@ -392,7 +412,13 @@ mod tests {
     use scurry_proto::button;
 
     fn mouse(seq: u16, buttons: u8, dx: i16, dy: i16) -> Vec<u8> {
-        let m = MouseState { buttons, dx, dy, wheel: 0, pan: 0 };
+        let m = MouseState {
+            buttons,
+            dx,
+            dy,
+            wheel: 0,
+            pan: 0,
+        };
         encode(kind::MOUSE, seq, &m.encode())
     }
 
@@ -413,8 +439,15 @@ mod tests {
         assert_eq!(out.len(), 1);
         let (seq, m) = parse(&out[0]);
         assert_eq!((m.dx, m.dy), (13, -2));
-        assert_eq!(m.buttons, button::LEFT, "buttons are absolute; the last one wins");
-        assert_eq!(seq, 3, "carrying the first would make the next frame a straggler");
+        assert_eq!(
+            m.buttons,
+            button::LEFT,
+            "buttons are absolute; the last one wins"
+        );
+        assert_eq!(
+            seq, 3,
+            "carrying the first would make the next frame a straggler"
+        );
     }
 
     #[test]

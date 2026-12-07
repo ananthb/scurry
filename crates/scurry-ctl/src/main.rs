@@ -117,8 +117,7 @@ fn open_link() -> Result<Link> {
         }
         Err(cable) => {
             eprintln!("no cable ({cable}); scanning for a dongle over BLE...");
-            let d = Dongle::open_wireless(SCAN_FOR)
-                .map_err(|air| anyhow::anyhow!("{air}"))?;
+            let d = Dongle::open_wireless(SCAN_FOR).map_err(|air| anyhow::anyhow!("{air}"))?;
             eprintln!("dongle: {}", d.describe());
             Ok(Link::Serial(d))
         }
@@ -141,7 +140,10 @@ impl Link {
                 if kind == kind::ACK {
                     bail!("{}", ack_message(&payload));
                 }
-                bail!("the app answered a {} with a {kind:#04x} message", name(req))
+                bail!(
+                    "the app answered a {} with a {kind:#04x} message",
+                    name(req)
+                )
             }
             Link::Serial(d) => request(d, req, payload, want),
         }
@@ -159,12 +161,22 @@ fn firmware() -> Result<()> {
     let info = scurry_ctl::update::firmware_info(&mut link)?;
 
     let running = info.version_str();
-    println!("dongle:  {}", if running.is_empty() { "(unversioned build)" } else { running });
-    println!("updates: {}", if info.ota_capable {
-        "supported"
-    } else {
-        "not supported by this build -- it has a single app slot, so it must be \n         reflashed over the cable once before it can take an update"
-    });
+    println!(
+        "dongle:  {}",
+        if running.is_empty() {
+            "(unversioned build)"
+        } else {
+            running
+        }
+    );
+    println!(
+        "updates: {}",
+        if info.ota_capable {
+            "supported"
+        } else {
+            "not supported by this build -- it has a single app slot, so it must be \n         reflashed over the cable once before it can take an update"
+        }
+    );
     if info.pending_verify {
         println!("note:    this image is still on probation and has not confirmed itself yet");
     }
@@ -173,7 +185,10 @@ fn firmware() -> Result<()> {
         Ok(rel) => {
             println!("latest:  {}", rel.tag);
             if scurry_ctl::update::is_newer(&rel.tag, running) {
-                println!("\n{} is newer. Run `scurry-ctl flash` to install it.", rel.tag);
+                println!(
+                    "\n{} is newer. Run `scurry-ctl flash` to install it.",
+                    rel.tag
+                );
             } else {
                 println!("\nNothing newer to install.");
             }
@@ -204,7 +219,11 @@ fn flash(args: &[String]) -> Result<()> {
         None => {
             eprintln!("checking for the latest release...");
             let rel = scurry_ctl::update::latest_release()?;
-            eprintln!("downloading {} ({})...", rel.tag, scurry_ctl::update::FIRMWARE_ASSET);
+            eprintln!(
+                "downloading {} ({})...",
+                rel.tag,
+                scurry_ctl::update::FIRMWARE_ASSET
+            );
             (scurry_ctl::update::download_firmware(&rel)?, rel.tag)
         }
     };
@@ -225,7 +244,11 @@ fn flash(args: &[String]) -> Result<()> {
     }
     eprintln!(
         "dongle runs {}, installing {what} ({} bytes)",
-        if info.version_str().is_empty() { "an unversioned build" } else { info.version_str() },
+        if info.version_str().is_empty() {
+            "an unversioned build"
+        } else {
+            info.version_str()
+        },
         image.len()
     );
 
@@ -287,12 +310,19 @@ fn provision(args: &[String]) -> Result<()> {
         None => {
             eprintln!("checking for the latest release...");
             let rel = scurry_ctl::update::latest_release()?;
-            eprintln!("downloading {} ({})...", rel.tag, scurry_ctl::provision::FACTORY_ASSET);
+            eprintln!(
+                "downloading {} ({})...",
+                rel.tag,
+                scurry_ctl::provision::FACTORY_ASSET
+            );
             (scurry_ctl::update::download_factory(&rel)?, rel.tag)
         }
     };
 
-    eprintln!("writing {what} ({} bytes) to the board on {port}", image.len());
+    eprintln!(
+        "writing {what} ({} bytes) to the board on {port}",
+        image.len()
+    );
     eprintln!("this erases the board: any bonds and stored layout go with it.");
 
     let mut last_pct = u32::MAX;
@@ -333,7 +363,10 @@ fn request(d: &mut Dongle, req: u8, payload: &[u8], want: u8) -> Result<Message>
                 return Ok(msg);
             }
             if msg.kind == kind::ACK {
-                bail!("the dongle refused the request: {}", ack_message(&msg.payload));
+                bail!(
+                    "the dongle refused the request: {}",
+                    ack_message(&msg.payload)
+                );
             }
         }
     }
@@ -378,7 +411,11 @@ fn probe() -> Result<()> {
     for p in &ports {
         let is_dongle = (p.port_name.contains("usbmodem") || p.port_name.contains("ttyACM"))
             && !p.port_name.contains("/tty.");
-        println!("{}{}", p.port_name, if is_dongle { " <- dongle" } else { "" });
+        println!(
+            "{}{}",
+            p.port_name,
+            if is_dongle { " <- dongle" } else { "" }
+        );
     }
     Ok(())
 }
@@ -407,12 +444,21 @@ fn test_move() -> Result<()> {
     for (label, dx) in [("right", 12i16), ("left", -12i16)] {
         eprintln!("--- {label} ---");
         for _ in 0..160 {
-            let st = MouseState { buttons: 0, dx, dy: 0, wheel: 0, pan: 0 };
+            let st = MouseState {
+                buttons: 0,
+                dx,
+                dy: 0,
+                wheel: 0,
+                pan: 0,
+            };
             d.send(kind::MOUSE, &st.encode())?;
             std::thread::sleep(Duration::from_millis(8));
             while let Some(m) = d.recv(Duration::from_millis(1), &mut on_log)? {
                 match m.kind {
-                    kind::FOCUS => eprintln!("FOCUS -> node {}", m.payload.first().copied().unwrap_or(255)),
+                    kind::FOCUS => eprintln!(
+                        "FOCUS -> node {}",
+                        m.payload.first().copied().unwrap_or(255)
+                    ),
                     k => eprintln!("message kind {k:#04x}, {} bytes", m.payload.len()),
                 }
             }
@@ -423,7 +469,10 @@ fn test_move() -> Result<()> {
     while std::time::Instant::now() < deadline {
         if let Some(m) = d.recv(Duration::from_millis(100), &mut on_log)? {
             if m.kind == kind::FOCUS {
-                eprintln!("FOCUS -> node {}", m.payload.first().copied().unwrap_or(255));
+                eprintln!(
+                    "FOCUS -> node {}",
+                    m.payload.first().copied().unwrap_or(255)
+                );
             }
         }
     }
@@ -458,10 +507,19 @@ fn status() -> Result<()> {
         let addr = if s.bda == [0u8; 6] {
             "-".to_string()
         } else {
-            s.bda.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+            s.bda
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
         };
         // Node ids are slot + 1; node 0 is the controller's own screen.
-        println!("{:<6} {:<11} {}", s.slot + 1, if s.connected { "yes" } else { "no" }, addr);
+        println!(
+            "{:<6} {:<11} {}",
+            s.slot + 1,
+            if s.connected { "yes" } else { "no" },
+            addr
+        );
     }
     Ok(())
 }
@@ -490,7 +548,10 @@ fn set_config(path: &str) -> Result<()> {
 }
 
 fn format_bda(bda: [u8; 6]) -> String {
-    bda.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    bda.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Show which controllers are authorised, and which one has the wheel.
@@ -507,7 +568,11 @@ fn wireless() -> Result<()> {
             // Driving is not the same as connected: several may be connected
             // at once and exactly one sends input.
             let state = if w.is_active(bda) {
-                if w.wireless_driving { "driving" } else { "connected" }
+                if w.wireless_driving {
+                    "driving"
+                } else {
+                    "connected"
+                }
             } else {
                 "authorised"
             };
@@ -543,17 +608,18 @@ fn pair(seconds: Option<&str>) -> Result<()> {
         bail!("a zero-second window would close before anything could use it");
     }
     if wireless_requested() {
-        bail!("the dongle refuses to change pairing over the wireless link. \n\
-               Use the cable, or press the dongle's button three times.");
+        bail!(
+            "the dongle refuses to change pairing over the wireless link. \n\
+               Use the cable, or press the dongle's button three times."
+        );
     }
-    let msg = open_link()?.request(
-        kind::SET_WIRELESS,
-        &[wireless_op::PAIR, secs],
-        kind::ACK,
-    )?;
+    let msg = open_link()?.request(kind::SET_WIRELESS, &[wireless_op::PAIR, secs], kind::ACK)?;
     let code = msg.payload.first().copied().unwrap_or(ack::BAD_REQUEST);
     if code != ack::OK {
-        bail!("the dongle refused to open the window: {}", ack_message(&msg.payload));
+        bail!(
+            "the dongle refused to open the window: {}",
+            ack_message(&msg.payload)
+        );
     }
     println!("pairing window open for {secs}s.");
     println!("Now run: scurry-ctl --wireless ping");

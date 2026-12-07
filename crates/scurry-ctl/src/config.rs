@@ -114,7 +114,10 @@ impl InputConfig {
 pub fn parse_bda(text: &str) -> Result<[u8; 6]> {
     let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if hex.len() != 12 {
-        bail!("{text:?} is not a Bluetooth address (need 12 hex digits, got {})", hex.len());
+        bail!(
+            "{text:?} is not a Bluetooth address (need 12 hex digits, got {})",
+            hex.len()
+        );
     }
     let mut out = [0u8; 6];
     for (i, byte) in out.iter_mut().enumerate() {
@@ -125,13 +128,16 @@ pub fn parse_bda(text: &str) -> Result<[u8; 6]> {
 }
 
 pub fn format_bda(bda: [u8; 6]) -> String {
-    bda.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    bda.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading layout at {path}"))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading layout at {path}"))?;
         let cfg: Config = toml::from_str(&text).context("parsing layout")?;
         if cfg.screens.is_empty() {
             bail!("layout declares no screens");
@@ -146,7 +152,10 @@ impl Config {
     /// bare INVALID_LAYOUT ack from across the wire.
     pub fn validate(&self) -> Result<()> {
         if self.screens.len() > MAX_SCREENS {
-            bail!("{} screens declared, the dongle holds at most {MAX_SCREENS}", self.screens.len());
+            bail!(
+                "{} screens declared, the dongle holds at most {MAX_SCREENS}",
+                self.screens.len()
+            );
         }
         let screens: Vec<Screen> = self
             .screens
@@ -191,12 +200,15 @@ impl Config {
             bail!("dongle reported {count} screens, more than the {MAX_SCREENS} maximum");
         }
         if p.len() < 1 + count * SCREEN_WIRE_LEN {
-            bail!("config payload is short: {} bytes for {count} screens", p.len());
+            bail!(
+                "config payload is short: {} bytes for {count} screens",
+                p.len()
+            );
         }
         let mut screens = Vec::with_capacity(count);
         for i in 0..count {
-            let w = ScreenWire::decode(&p[1 + i * SCREEN_WIRE_LEN..])
-                .context("decoding a screen")?;
+            let w =
+                ScreenWire::decode(&p[1 + i * SCREEN_WIRE_LEN..]).context("decoding a screen")?;
             screens.push(ScreenConfig {
                 name: w.name_str().to_string(),
                 node: w.node,
@@ -284,7 +296,10 @@ mod tests {
     fn addresses_survive_the_round_trip() {
         let cfg = sample();
         let back = Config::from_payload(&cfg.to_payload().unwrap()).unwrap();
-        assert_eq!(back.screens[1].address.as_deref(), Some("f0:68:e3:e5:d1:b1"));
+        assert_eq!(
+            back.screens[1].address.as_deref(),
+            Some("f0:68:e3:e5:d1:b1")
+        );
         // An unpinned screen must come back unpinned, not as all-zeroes text.
         assert_eq!(back.screens[0].address, None);
     }
@@ -292,7 +307,10 @@ mod tests {
     #[test]
     fn input_profiles_survive_the_round_trip() {
         let back = Config::from_payload(&sample().to_payload().unwrap()).unwrap();
-        let input = back.screens[1].input.as_ref().expect("profile should survive");
+        let input = back.screens[1]
+            .input
+            .as_ref()
+            .expect("profile should survive");
         assert_eq!(input.modifiers.as_deref(), Some("swap-gui-ctrl"));
         assert_eq!(input.mouse_scale, Some(150));
         // An untranslated screen must come back with no profile rather than an
@@ -302,11 +320,23 @@ mod tests {
 
     #[test]
     fn rejects_settings_that_would_break_the_pointer() {
-        let bad = InputConfig { mouse_scale: Some(0), ..Default::default() };
-        assert!(bad.to_profile().is_err(), "a zero scale would freeze the pointer");
+        let bad = InputConfig {
+            mouse_scale: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            bad.to_profile().is_err(),
+            "a zero scale would freeze the pointer"
+        );
 
-        let typo = InputConfig { modifiers: Some("swap_gui_ctrl".into()), ..Default::default() };
-        assert!(typo.to_profile().is_err(), "a misspelled mode must not silently do nothing");
+        let typo = InputConfig {
+            modifiers: Some("swap_gui_ctrl".into()),
+            ..Default::default()
+        };
+        assert!(
+            typo.to_profile().is_err(),
+            "a misspelled mode must not silently do nothing"
+        );
     }
 
     #[test]
@@ -322,6 +352,9 @@ mod tests {
     #[test]
     fn short_payload_is_an_error_not_a_panic() {
         assert!(Config::from_payload(&[]).is_err());
-        assert!(Config::from_payload(&[2, 0, 0]).is_err(), "claims 2 screens, carries none");
+        assert!(
+            Config::from_payload(&[2, 0, 0]).is_err(),
+            "claims 2 screens, carries none"
+        );
     }
 }
