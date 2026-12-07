@@ -96,7 +96,7 @@ pub unsafe extern "C" fn scurry_layout_load(data: *const u8, len: usize) -> i32 
     // had under the previous one.
     PROFILES = [InputProfile::identity(); MAX_SCREENS];
     let mut pins = 0usize;
-    for i in 0..count {
+    for (i, slot) in screens.iter_mut().enumerate().take(count) {
         let off = 1 + i * SCREEN_WIRE_LEN;
         let w = match ScreenWire::decode(&buf[off..]) {
             Some(w) => w,
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn scurry_layout_load(data: *const u8, len: usize) -> i32 
         if w.width <= 0 || w.height <= 0 {
             return -5;
         }
-        screens[i] = Screen::new(w.node, w.name_str(), w.x, w.y, w.width, w.height);
+        *slot = Screen::new(w.node, w.name_str(), w.x, w.y, w.width, w.height);
         if (w.node as usize) < MAX_SCREENS {
             PROFILES[w.node as usize] = w.profile;
         }
