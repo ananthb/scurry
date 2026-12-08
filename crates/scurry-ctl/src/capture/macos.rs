@@ -287,9 +287,7 @@ fn install_cleanup() {
                 .spawn(move || {
                     let mut sig = 0u8;
                     loop {
-                        let n = unsafe {
-                            libc::read(read_fd, (&mut sig as *mut u8).cast::<c_void>(), 1)
-                        };
+                        let n = libc::read(read_fd, (&mut sig as *mut u8).cast::<c_void>(), 1);
                         if n > 0 {
                             restore_cursor();
                             std::process::exit(128 + sig as i32);
