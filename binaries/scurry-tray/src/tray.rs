@@ -295,7 +295,9 @@ impl App {
         if self.link.is_none() {
             return;
         }
-        let Some(fresh) = self.find_link() else { return };
+        let Some(fresh) = self.find_link() else {
+            return;
+        };
 
         // The reader holds its own clone, so swapping what is inside the mutex
         // would not reach it: it would go on reading the link being replaced.
@@ -327,7 +329,9 @@ impl App {
 
     /// Open a dongle for the first time and start everything that hangs off it.
     fn open(&mut self) {
-        let Some(dongle) = self.find_link() else { return };
+        let Some(dongle) = self.find_link() else {
+            return;
+        };
         eprintln!("dongle: {}", dongle.describe());
         self.wireless = dongle.is_wireless();
         let link = Arc::new(Mutex::new(dongle));
@@ -384,9 +388,7 @@ impl App {
                 scurry_proto::kind::ACK,
                 Duration::from_secs(3),
             ) {
-                Ok((_, p))
-                    if p.first().copied() == Some(scurry_proto::ack::OK) =>
-                {
+                Ok((_, p)) if p.first().copied() == Some(scurry_proto::ack::OK) => {
                     eprintln!(
                         "pairing window open for 60s -- start a controller with --wireless now"
                     );

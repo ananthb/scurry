@@ -96,7 +96,7 @@ pub unsafe extern "C" fn scurry_layout_load(data: *const u8, len: usize) -> i32 
     // had under the previous one.
     PROFILES = [InputProfile::identity(); MAX_SCREENS];
     let mut pins = 0usize;
-    for i in 0..count {
+    for (i, slot) in screens.iter_mut().enumerate().take(count) {
         let off = 1 + i * SCREEN_WIRE_LEN;
         let w = match ScreenWire::decode(&buf[off..]) {
             Some(w) => w,
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn scurry_layout_load(data: *const u8, len: usize) -> i32 
         if w.width <= 0 || w.height <= 0 {
             return -5;
         }
-        screens[i] = Screen::new(w.node, w.name_str(), w.x, w.y, w.width, w.height);
+        *slot = Screen::new(w.node, w.name_str(), w.x, w.y, w.width, w.height);
         if (w.node as usize) < MAX_SCREENS {
             PROFILES[w.node as usize] = w.profile;
         }
@@ -234,7 +234,16 @@ pub unsafe extern "C" fn scurry_map_mouse(
         (wheel, pan)
     };
 
-    core::ptr::write(out, ScurryMouse { buttons, dx, dy, wheel, pan });
+    core::ptr::write(
+        out,
+        ScurryMouse {
+            buttons,
+            dx,
+            dy,
+            wheel,
+            pan,
+        },
+    );
     0
 }
 
@@ -366,10 +375,26 @@ pub unsafe extern "C" fn scurry_layout_settle(out: *mut ScurryRoute) -> i32 {
     HAS_PENDING.store(false, Ordering::Release);
     layout.set_available(PENDING_MASK.load(Ordering::Relaxed));
 
-    let Some(Motion::Crossed { from, to, edge, ratio, .. }) = layout.home_if_stranded() else {
+    let Some(Motion::Crossed {
+        from,
+        to,
+        edge,
+        ratio,
+        ..
+    }) = layout.home_if_stranded()
+    else {
         return 0;
     };
-    core::ptr::write(out, ScurryRoute { crossed: 1, from, to, edge: edge_to_wire(edge), ratio });
+    core::ptr::write(
+        out,
+        ScurryRoute {
+            crossed: 1,
+            from,
+            to,
+            edge: edge_to_wire(edge),
+            ratio,
+        },
+    );
     1
 }
 
@@ -396,12 +421,26 @@ pub unsafe extern "C" fn scurry_layout_advance(dx: i32, dy: i32, out: *mut Scurr
     let motion = layout.advance(dx, dy);
 
     let r = match motion {
-        Motion::Stayed { node, .. } => {
-            ScurryRoute { crossed: 0, from: node, to: node, edge: 0, ratio: 0 }
-        }
-        Motion::Crossed { from, to, edge, ratio, .. } => {
-            ScurryRoute { crossed: 1, from, to, edge: edge_to_wire(edge), ratio }
-        }
+        Motion::Stayed { node, .. } => ScurryRoute {
+            crossed: 0,
+            from: node,
+            to: node,
+            edge: 0,
+            ratio: 0,
+        },
+        Motion::Crossed {
+            from,
+            to,
+            edge,
+            ratio,
+            ..
+        } => ScurryRoute {
+            crossed: 1,
+            from,
+            to,
+            edge: edge_to_wire(edge),
+            ratio,
+        },
     };
     core::ptr::write(out, r);
     0

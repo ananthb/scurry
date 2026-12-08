@@ -78,7 +78,8 @@ pub fn latest_release() -> Result<Release> {
 
     let find = |name: &str| -> Option<String> {
         assets.iter().find_map(|a| {
-            (a["name"].as_str()? == name).then(|| a["browser_download_url"].as_str())?
+            (a["name"].as_str()? == name)
+                .then(|| a["browser_download_url"].as_str())?
                 .map(str::to_string)
         })
     };
@@ -141,7 +142,10 @@ fn download_asset(release: &Release, name: &str, url: &str) -> Result<Vec<u8>> {
     let image = get(url)?;
 
     let Some(sums) = &release.checksums_url else {
-        eprintln!("warning: release {} has no SHA256SUMS to check against", release.tag);
+        eprintln!(
+            "warning: release {} has no SHA256SUMS to check against",
+            release.tag
+        );
         return Ok(image);
     };
 
@@ -188,7 +192,10 @@ pub fn is_newer(candidate: &str, running: &str) -> bool {
         return false;
     }
     for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
         if x != y {
             return x > y;
         }
@@ -207,11 +214,7 @@ pub fn firmware_info(link: &mut dyn Link) -> Result<FirmwareInfo> {
 /// Push an image and reboot into it.
 ///
 /// `progress` is called with (bytes sent, total) as the transfer proceeds.
-pub fn flash(
-    link: &mut dyn Link,
-    image: &[u8],
-    progress: &mut dyn FnMut(u32, u32),
-) -> Result<()> {
+pub fn flash(link: &mut dyn Link, image: &[u8], progress: &mut dyn FnMut(u32, u32)) -> Result<()> {
     if image.is_empty() {
         bail!("the firmware image is empty");
     }
@@ -245,11 +248,8 @@ pub fn flash(
     let mut chunk = vec![0u8; 4 + OTA_CHUNK_MAX];
     while sent < image.len() {
         let n = OTA_CHUNK_MAX.min(image.len() - sent);
-        let used = scurry_proto::OtaChunk::encode_into(
-            sent as u32,
-            &image[sent..sent + n],
-            &mut chunk,
-        );
+        let used =
+            scurry_proto::OtaChunk::encode_into(sent as u32, &image[sent..sent + n], &mut chunk);
 
         // The reply is the flow control: the next chunk does not go out until
         // this one is on flash.
@@ -299,7 +299,9 @@ fn check_ack(payload: &[u8], what: &str) -> Result<()> {
              controller that has already been authorised -- press the dongle's button \
              three times and pair, or use the cable."
         ),
-        Some(ack::OTA_FAILED) => bail!("{what}: the update failed. The dongle is still running the old firmware."),
+        Some(ack::OTA_FAILED) => {
+            bail!("{what}: the update failed. The dongle is still running the old firmware.")
+        }
         Some(ack::BAD_REQUEST) => bail!(
             "{what}: the dongle did not understand the request. Firmware older than \
              this tool cannot be updated over the wire -- use the cable and idf.py once, \

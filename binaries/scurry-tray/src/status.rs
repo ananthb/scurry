@@ -69,11 +69,7 @@ impl Snapshot {
 /// The menu is rebuilt on the UI thread, and a dongle query can take up to a
 /// few seconds. Doing it inline would freeze the menu for that long, so the UI
 /// only ever reads the most recent cached answer.
-pub fn spawn_poller(
-    link: Arc<Mutex<Dongle>>,
-    state: Arc<DaemonState>,
-    out: Arc<Mutex<Snapshot>>,
-) {
+pub fn spawn_poller(link: Arc<Mutex<Dongle>>, state: Arc<DaemonState>, out: Arc<Mutex<Snapshot>>) {
     std::thread::spawn(move || {
         // Carried across polls. A poll that goes unanswered is not news that
         // the layout changed, and publishing an empty list for it emptied the
