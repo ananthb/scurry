@@ -134,7 +134,7 @@ jobs:
             cd firmware/dongle
             idf.py set-target esp32c3
             idf.py build
-            idf.py merge-bin -o ../../dist/scurry-dongle-esp32c3-factory.bin
+            idf.py merge-bin -o "$PWD/../../dist/scurry-dongle-esp32c3-factory.bin"
           '
           cp firmware/dongle/build/hidd_demos.bin dist/scurry-dongle-esp32c3.bin
           ls -l dist/

@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
         with:
-          use-magic-cache: "true"
+          use-magic-cache: "false"
       - uses: actions/cache@v6
         with:
           path: crates/scurry-ffi/target
@@ -72,5 +72,5 @@ jobs:
             cd firmware/dongle
             idf.py set-target esp32c3
             idf.py build
-            idf.py merge-bin -o build/scurry-dongle-esp32c3-factory.bin
+            idf.py merge-bin -o "$PWD/build/scurry-dongle-esp32c3-factory.bin"
           '
