@@ -186,6 +186,28 @@ pub fn load_identity() -> Result<Identity> {
     Identity::decode(&p).ok_or_else(|| anyhow::anyhow!("the identity reply was too short"))
 }
 
+/// Ask which targets are bonded and connected, for the settings process.
+pub fn load_status() -> Result<Vec<SlotStatus>> {
+    let mut c = Client::connect()?;
+    let (k, p) = c.request(kind::GET_STATUS, &[])?;
+    if k == kind::ACK {
+        anyhow::bail!("could not read dongle status: {}", ack_message(&p));
+    }
+    if k != kind::STATUS {
+        anyhow::bail!("the app answered a status request with a {k:#04x} message");
+    }
+    let mut slots = Vec::new();
+    if let Some(&count) = p.first() {
+        for i in 0..count as usize {
+            let off = 1 + i * SlotStatus::WIRE_LEN;
+            if let Some(slot) = p.get(off..).and_then(SlotStatus::decode) {
+                slots.push(slot);
+            }
+        }
+    }
+    Ok(slots)
+}
+
 /// Read the layout through the control socket, for the settings process.
 pub fn load_config() -> Result<Config> {
     let mut c = Client::connect()?;
