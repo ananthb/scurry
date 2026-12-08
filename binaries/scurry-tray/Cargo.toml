@@ -16,7 +16,7 @@ scurry-ctl = { path = "../../crates/scurry-ctl" }
 anyhow = "1"
 tray-icon = "0.21"
 winit = "0.30"
-png = "0.17"
+png = "0.18"
 open = "5"
 # The settings pane. Runs in its own process: winit permits exactly one event
 # loop per process and the tray already owns one.
