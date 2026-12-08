@@ -1,3 +1,18 @@
 {
-  "$schema": "https://docs.renovatebot.com/renovate-schema.json"
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "automerge": false,
+  "platformAutomerge": false,
+  "separateMinorPatch": true,
+  "packageRules": [
+    {
+      "description": "Automerge stable patches for allowlisted dependencies after CI",
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["binaries/scurry-tray/Cargo.toml", "crates/scurry-ctl/Cargo.toml"],
+      "matchPackageNames": ["anyhow", "open", "serde", "serde_json"],
+      "matchCurrentVersion": "/^[1-9]\\d*\\.\\d+\\.\\d+$/",
+      "matchUpdateTypes": ["patch"],
+      "minimumReleaseAge": "7 days",
+      "automerge": true
+    }
+  ]
 }
