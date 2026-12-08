@@ -65,6 +65,11 @@ pub struct FirmwarePane {
     /// silently offering nothing.
     check_error: Option<String>,
     local_path: String,
+    /// Port awaiting explicit confirmation before destructive factory flashing.
+    confirm_provision: Option<String>,
+    /// Guards the automatic post-flash refresh so it fires once per completed
+    /// operation instead of every frame.
+    refreshed_after_done: bool,
     progress: Arc<Mutex<Progress>>,
     refresh_rx: Option<mpsc::Receiver<RefreshResult>>,
     rescan_rx: Option<mpsc::Receiver<Vec<provision::Candidate>>>,
@@ -78,6 +83,8 @@ impl Default for FirmwarePane {
             latest: None,
             check_error: None,
             local_path: String::new(),
+            confirm_provision: None,
+            refreshed_after_done: false,
             progress: Arc::new(Mutex::new(Progress::Idle)),
             refresh_rx: None,
             rescan_rx: None,
@@ -161,6 +168,11 @@ impl FirmwarePane {
             match rx.try_recv() {
                 Ok(res) => {
                     self.blank_ports = res.blank_ports;
+                    if let Some(port) = &self.confirm_provision {
+                        if !self.blank_ports.iter().any(|b| &b.port == port) {
+                            self.confirm_provision = None;
+                        }
+                    }
                     self.info = res.info;
                     if res.latest.is_some() {
                         self.latest = res.latest;
@@ -178,6 +190,11 @@ impl FirmwarePane {
             match rx.try_recv() {
                 Ok(ports) => {
                     self.blank_ports = ports;
+                    if let Some(port) = &self.confirm_provision {
+                        if !self.blank_ports.iter().any(|b| &b.port == port) {
+                            self.confirm_provision = None;
+                        }
+                    }
                     self.rescan_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -189,6 +206,8 @@ impl FirmwarePane {
     }
 
     fn start(&mut self, source: Source, ctx: &egui::Context) {
+        self.confirm_provision = None;
+        self.refreshed_after_done = false;
         let progress = Arc::clone(&self.progress);
         let ctx = ctx.clone();
         *lock_unpoisoned(&progress) = Progress::Working("Preparing…".into());
@@ -285,7 +304,6 @@ impl FirmwarePane {
         ui.label("New board — not running scurry yet:");
         let busy = self.busy();
         let local = self.local_path.trim().to_string();
-        let mut chosen: Option<String> = None;
 
         for board in &self.blank_ports {
             ui.horizontal(|ui| {
@@ -294,22 +312,46 @@ impl FirmwarePane {
                     ui.weak(product);
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Flash scurry onto it"))
+                    .add_enabled(!busy, egui::Button::new("Flash blank board"))
                     .clicked()
                 {
-                    chosen = Some(board.port.clone());
+                    self.confirm_provision = Some(board.port.clone());
                 }
             });
+        }
+
+        if let Some(port) = self.confirm_provision.clone() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style())
+                .stroke(egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgb(0xe5, 0x99, 0x33),
+                ))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xe5, 0x99, 0x33),
+                        format!(
+                            "Warning: flashing {port} will erase NVS, Bluetooth bonds, and any stored layout on this board."
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Confirm erase & flash"))
+                            .clicked()
+                        {
+                            let file = (!local.is_empty()).then_some(local.clone());
+                            self.start(Source::Provision { port, file }, ctx);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_provision = None;
+                        }
+                    });
+                });
         }
 
         ui.weak(
             "This erases the board: a dongle already in service loses its bonds and layout. Uses the local image above when one is given, otherwise the latest release.",
         );
-
-        if let Some(port) = chosen {
-            let file = (!local.is_empty()).then_some(local);
-            self.start(Source::Provision { port, file }, ctx);
-        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -448,7 +490,7 @@ impl FirmwarePane {
         self.progress_ui(ui, ctx);
     }
 
-    fn progress_ui(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn progress_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let progress = lock_unpoisoned(&self.progress).clone();
         match progress {
             Progress::Idle => {}
@@ -468,6 +510,10 @@ impl FirmwarePane {
                 ctx.request_repaint();
             }
             Progress::Done(msg) => {
+                if !self.refreshed_after_done {
+                    self.refreshed_after_done = true;
+                    self.refresh(ctx);
+                }
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(60, 160, 60), msg);
             }

@@ -91,6 +91,15 @@ fn icon() -> Result<tray_icon::Icon> {
         .map_err(|e| anyhow!("building tray icon: {e}"))
 }
 
+#[derive(PartialEq, Eq)]
+struct RenderedState {
+    snap: Snapshot,
+    login_enabled: bool,
+    wireless: bool,
+    pairing_active: bool,
+    capture_error: Option<String>,
+}
+
 struct App {
     tray: Option<TrayIcon>,
     /// The dongle link, once one has been found. Absent means unplugged, which
@@ -110,7 +119,7 @@ struct App {
     /// must not rebuild unconditionally -- doing that made the menu close the
     /// moment it was opened, roughly every two seconds. Rebuild only when
     /// something a person would see has actually changed.
-    rendered: Option<(Snapshot, bool, bool)>,
+    rendered: Option<RenderedState>,
     next_refresh: Instant,
     /// True while the held link is over the air rather than the cable. Cached
     /// rather than read from the link, so building the menu never waits behind
@@ -130,6 +139,14 @@ struct App {
     /// Shared with the status poller so it pauses while `link_failed` is true
     /// and re-queries `GET_IDENTITY` after a replug.
     link_health: Arc<LinkHealth>,
+    /// Pending result of an asynchronous `SET_WIRELESS` pairing request.
+    pairing_rx: Option<mpsc::Receiver<Option<Instant>>>,
+    /// Deadline until which the dongle's wireless controller pairing window is
+    /// expected to remain open.
+    pairing_until: Option<Instant>,
+    /// Last capture setup error (macOS), shown in the tray status line so
+    /// failures are visible outside stderr.
+    capture_error: Option<String>,
     /// When capture may next be attempted. Retrying on every poll meant
     /// `CGEventTapCreate` was called every two seconds for as long as the user
     /// took to grant Accessibility.
@@ -156,11 +173,18 @@ impl App {
             next_scan: Instant::now(),
             link_failed: false,
             link_health: Arc::new(LinkHealth::default()),
+            pairing_rx: None,
+            pairing_until: None,
+            capture_error: None,
             #[cfg(target_os = "macos")]
             next_capture_try: Instant::now(),
             #[cfg(target_os = "macos")]
             capture_backoff: REFRESH,
         }
+    }
+
+    fn pairing_active(&self) -> bool {
+        self.pairing_until.is_some_and(|t| Instant::now() < t)
     }
 
     /// Start capture, if there is a dongle to capture for and it is not already
@@ -182,6 +206,7 @@ impl App {
         // takes to find the switch is pure noise; the trust check answers the
         // same question without touching the event system.
         if !scurry_ctl::capture::accessibility_trusted(false) {
+            self.capture_error = None;
             self.next_capture_try = Instant::now() + REFRESH;
             return;
         }
@@ -190,12 +215,14 @@ impl App {
                 eprintln!("capture started");
                 self._tap = Some(tap);
                 self.capture_backoff = REFRESH;
+                self.capture_error = None;
             }
             Err(e) => {
                 // Trusted and still failing means something other than
                 // permission, which is unlikely to clear up within two seconds.
                 // Back off, so a persistent failure does not repeat the same
                 // complaint forever.
+                self.capture_error = Some(format!("Capture unavailable: {e}"));
                 eprintln!(
                     "capture unavailable, retrying in {:?}: {e}",
                     self.capture_backoff
@@ -386,10 +413,12 @@ impl App {
     ///
     /// On a worker thread: the request waits on the dongle for up to three
     /// seconds, and this is called from the event loop that draws the menu.
-    fn open_pairing_window(&self) {
+    fn open_pairing_window(&mut self) {
         let Some(link) = &self.link else { return };
         let link = Arc::clone(link);
         let state = Arc::clone(&self.state);
+        let (tx, rx) = mpsc::channel();
+        self.pairing_rx = Some(rx);
         std::thread::spawn(move || {
             let payload = [scurry_proto::wireless_op::PAIR, 60];
             match state.request(
@@ -403,17 +432,23 @@ impl App {
                     eprintln!(
                         "pairing window open for 60s -- start a controller with --wireless now"
                     );
+                    let _ = tx.send(Some(Instant::now() + Duration::from_secs(60)));
                 }
                 Ok((_, p)) => {
-                    eprintln!("the dongle refused to open the window: {}", ack_message(&p))
+                    eprintln!("the dongle refused to open the window: {}", ack_message(&p));
+                    let _ = tx.send(None);
                 }
-                Err(e) => eprintln!("could not open the pairing window: {e}"),
+                Err(e) => {
+                    eprintln!("could not open the pairing window: {e}");
+                    let _ = tx.send(None);
+                }
             }
         });
     }
 
     fn build_menu(&self, snap: &Snapshot) -> Menu {
         let menu = Menu::new();
+        let pairing_active = self.pairing_active();
 
         match snap {
             Snapshot::NoDongle => {
@@ -436,6 +471,18 @@ impl App {
                 // First line: which dongle the rest of the menu is about.
                 if let Some(id) = identity {
                     let _ = menu.append(&MenuItem::new(id.name_str(), false, None));
+                }
+
+                if let Some(err) = &self.capture_error {
+                    let _ = menu.append(&MenuItem::new(err, false, None));
+                }
+
+                if pairing_active {
+                    let _ = menu.append(&MenuItem::new(
+                        "Pairing open (check dongle screen for passkey)",
+                        false,
+                        None,
+                    ));
                 }
 
                 let here = *focus == 0;
@@ -502,14 +549,17 @@ impl App {
         // machine here should take physical access -- so offering it while
         // connected over the air would be offering something that cannot work.
         let attached = matches!(snap, Snapshot::Ready { .. });
+        let pair_label = if pairing_active {
+            "Pairing open (check dongle screen for passkey)"
+        } else if self.wireless {
+            "Pair a wireless controller (needs the cable)"
+        } else {
+            "Pair a wireless controller…"
+        };
         let _ = menu.append(&MenuItem::with_id(
             MenuId::new(ID_PAIR),
-            if self.wireless {
-                "Pair a wireless controller (needs the cable)"
-            } else {
-                "Pair a wireless controller…"
-            },
-            attached && !self.wireless,
+            pair_label,
+            attached && !self.wireless && !pairing_active,
             None,
         ));
         let _ = menu.append(&CheckMenuItem::with_id(
@@ -531,6 +581,25 @@ impl App {
 
     fn refresh(&mut self) {
         self.try_attach();
+
+        if let Some(rx) = &self.pairing_rx {
+            match rx.try_recv() {
+                Ok(until) => {
+                    self.pairing_until = until;
+                    self.pairing_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pairing_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.pairing_until.is_some_and(|t| Instant::now() >= t)
+            || self.link.is_none()
+            || self.link_failed
+        {
+            self.pairing_until = None;
+        }
 
         // A dead link reads as no dongle. The poller cannot tell the difference
         // on its own: its requests to a vanished device simply time out, and it
@@ -560,12 +629,26 @@ impl App {
 
         // login::enabled() reads the filesystem and is part of what the menu
         // shows, so it belongs in the comparison.
-        let state = (snap, login::enabled(), self.wireless);
+        let pairing_active = self.pairing_active();
+        let state = RenderedState {
+            snap,
+            login_enabled: login::enabled(),
+            wireless: self.wireless,
+            pairing_active,
+            capture_error: self.capture_error.clone(),
+        };
         if self.rendered.as_ref() != Some(&state) {
-            let menu = self.build_menu(&state.0);
+            let menu = self.build_menu(&state.snap);
+            let tooltip = if state.pairing_active && matches!(state.snap, Snapshot::Ready { .. }) {
+                "scurry — pairing open (check dongle screen for passkey)".to_string()
+            } else if let Some(err) = &state.capture_error {
+                format!("scurry — {err}")
+            } else {
+                state.snap.tooltip()
+            };
             if let Some(tray) = &self.tray {
                 tray.set_menu(Some(Box::new(menu)));
-                let _ = tray.set_tooltip(Some(state.0.tooltip()));
+                let _ = tray.set_tooltip(Some(tooltip));
             }
             self.rendered = Some(state);
         }
