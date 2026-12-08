@@ -16,7 +16,9 @@ pub mod keymap;
 pub mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{accessibility_trusted, install, resync_cursor, run, CaptureHandle};
+pub use macos::{
+    accessibility_trusted, install, local_desktop_rect, resync_cursor, run, CaptureHandle,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(
@@ -41,6 +43,15 @@ fn apply_focus(_node: u8) {}
 /// for what this is for.
 #[cfg(not(target_os = "macos"))]
 pub fn resync_cursor() {}
+
+/// Bounding rectangle `(x, y, width, height)` of the local desktop across all
+/// active displays, in the same point units input capture uses.
+///
+/// Returns `None` on platforms without local display enumeration.
+#[cfg(not(target_os = "macos"))]
+pub fn local_desktop_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
 
 /// Per-generation handles for the active reader thread.
 ///
@@ -193,6 +204,76 @@ pub fn watch(dongle: &Arc<Mutex<Dongle>>, state: &Arc<DaemonState>) -> Result<()
     Ok(())
 }
 
+/// A single physical display rectangle in the OS global desktop coordinate
+/// space (points on macOS). Secondary displays positioned to the left of or
+/// above the primary display have negative `x` or `y` origins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DisplayRect {
+    /// True if `(x, y)` lies within `[self.x, self.x + self.w) x [self.y, self.y + self.h)`.
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && x >= self.x
+            && x < self.x.saturating_add(self.w)
+            && y >= self.y
+            && y < self.y.saturating_add(self.h)
+    }
+}
+
+/// Union bounding box of all active displays, or `None` if no valid display is
+/// present.
+pub fn desktop_bounds(displays: &[DisplayRect]) -> Option<DisplayRect> {
+    let mut iter = displays.iter().filter(|d| d.w > 0 && d.h > 0);
+    let first = *iter.next()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x.saturating_add(first.w);
+    let mut max_y = first.y.saturating_add(first.h);
+    for d in iter {
+        min_x = min_x.min(d.x);
+        min_y = min_y.min(d.y);
+        max_x = max_x.max(d.x.saturating_add(d.w));
+        max_y = max_y.max(d.y.saturating_add(d.h));
+    }
+    Some(DisplayRect {
+        x: min_x,
+        y: min_y,
+        w: max_x - min_x,
+        h: max_y - min_y,
+    })
+}
+
+fn any_display_contains(displays: &[DisplayRect], x: i32, y: i32) -> bool {
+    displays.iter().any(|d| d.contains(x, y))
+}
+
+/// Whether `(x, y)` sits within `slack` points of an outer boundary of the
+/// union of `displays`, returning `(on_x_outer_edge, on_y_outer_edge)`.
+///
+/// An internal seam between two adjacent displays is *not* an outer edge:
+/// stepping `slack + 1` points across it lands inside the neighbouring display.
+/// Staggered displays are handled per-coordinate: the overhang of a taller
+/// display beside a shorter one is still an outer edge where there is no
+/// neighbour.
+pub fn is_on_outer_edge(x: i32, y: i32, displays: &[DisplayRect], slack: i32) -> (bool, bool) {
+    if displays.is_empty() {
+        return (false, false);
+    }
+    let step = slack.max(0).saturating_add(1);
+    let on_x = !any_display_contains(displays, x.saturating_sub(step), y)
+        || !any_display_contains(displays, x.saturating_add(step), y);
+    let on_y = !any_display_contains(displays, x, y.saturating_sub(step))
+        || !any_display_contains(displays, x, y.saturating_add(step));
+    (on_x, on_y)
+}
+
 /// The rectangle the local cursor lives in, in the same units the layout uses
 /// for the local screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,19 +284,26 @@ pub struct Bounds {
     pub height: i32,
 }
 
-impl Bounds {
-    fn span(self, axis: Axis) -> (i32, i32) {
-        match axis {
-            Axis::X => (self.x, self.x + self.width - 1),
-            Axis::Y => (self.y, self.y + self.height - 1),
+impl From<Bounds> for DisplayRect {
+    fn from(b: Bounds) -> Self {
+        Self {
+            x: b.x,
+            y: b.y,
+            w: b.width,
+            h: b.height,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum Axis {
-    X,
-    Y,
+impl From<DisplayRect> for Bounds {
+    fn from(r: DisplayRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.w,
+            height: r.h,
+        }
+    }
 }
 
 /// How far to advance the dongle's model of the pointer for one event, while
@@ -259,10 +347,51 @@ pub fn local_delta(
     device: (i32, i32),
     bounds: Bounds,
 ) -> (i32, i32) {
-    (
-        axis_delta(now.0 - prev.0, device.0, now.0, bounds.span(Axis::X)),
-        axis_delta(now.1 - prev.1, device.1, now.1, bounds.span(Axis::Y)),
-    )
+    local_delta_displays(prev, now, device, &[DisplayRect::from(bounds)])
+}
+
+/// Multi-display counterpart to [`local_delta`].
+///
+/// Only falls back to `device` counts when the cursor is pinned against an
+/// *outer* boundary of the union of `displays` and moving outward. Crossing an
+/// internal seam between two local displays never triggers the fallback.
+pub fn local_delta_displays(
+    prev: (i32, i32),
+    now: (i32, i32),
+    device: (i32, i32),
+    displays: &[DisplayRect],
+) -> (i32, i32) {
+    let sx = now.0 - prev.0;
+    let sy = now.1 - prev.1;
+    if displays.is_empty() {
+        return (sx, sy);
+    }
+    let step = EDGE_SLACK + 1;
+    let dx = if sx != 0 {
+        sx
+    } else {
+        let pinned = (device.0 < 0
+            && !any_display_contains(displays, now.0.saturating_sub(step), now.1))
+            || (device.0 > 0 && !any_display_contains(displays, now.0.saturating_add(step), now.1));
+        if pinned {
+            device.0
+        } else {
+            0
+        }
+    };
+    let dy = if sy != 0 {
+        sy
+    } else {
+        let pinned = (device.1 < 0
+            && !any_display_contains(displays, now.0, now.1.saturating_sub(step)))
+            || (device.1 > 0 && !any_display_contains(displays, now.0, now.1.saturating_add(step)));
+        if pinned {
+            device.1
+        } else {
+            0
+        }
+    };
+    (dx, dy)
 }
 
 /// How near the boundary still counts as against it.
@@ -273,18 +402,6 @@ pub fn local_delta(
 /// and the pointer could never leave this machine at all. One point of slack
 /// costs at most one event's worth of over-reported motion.
 const EDGE_SLACK: i32 = 1;
-
-fn axis_delta(screen: i32, device: i32, pos: i32, (min, max): (i32, i32)) -> i32 {
-    if screen != 0 {
-        return screen;
-    }
-    let pinned = (device < 0 && pos <= min + EDGE_SLACK) || (device > 0 && pos >= max - EDGE_SLACK);
-    if pinned {
-        device
-    } else {
-        0
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -356,5 +473,170 @@ mod tests {
         // The other half of acceleration: a fast flick moves the cursor further
         // than the device counts. The cursor is what the user sees, so it wins.
         assert_eq!(local_delta((100, 500), (400, 500), (150, 0), MAC), (300, 0));
+    }
+
+    #[test]
+    fn desktop_bounds_unions_displays_including_negative_origins() {
+        assert_eq!(desktop_bounds(&[]), None);
+        assert_eq!(
+            desktop_bounds(&[DisplayRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 100
+            }]),
+            None
+        );
+
+        let main = DisplayRect {
+            x: 0,
+            y: 0,
+            w: 1512,
+            h: 982,
+        };
+        let left = DisplayRect {
+            x: -1920,
+            y: -98,
+            w: 1920,
+            h: 1080,
+        };
+        let above = DisplayRect {
+            x: 200,
+            y: -1440,
+            w: 2560,
+            h: 1440,
+        };
+
+        assert_eq!(desktop_bounds(&[main]), Some(main));
+        assert_eq!(
+            desktop_bounds(&[left, main]),
+            Some(DisplayRect {
+                x: -1920,
+                y: -98,
+                w: 3432,
+                h: 1080,
+            })
+        );
+        assert_eq!(
+            desktop_bounds(&[left, main, above]),
+            Some(DisplayRect {
+                x: -1920,
+                y: -1440,
+                w: 4680,
+                h: 2422,
+            })
+        );
+    }
+
+    #[test]
+    fn outer_edge_ignores_internal_seams_between_displays() {
+        let left = DisplayRect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let main = DisplayRect {
+            x: 0,
+            y: 0,
+            w: 1512,
+            h: 982,
+        };
+        let displays = [left, main];
+
+        // Interior of each display
+        assert_eq!(is_on_outer_edge(-960, 500, &displays, 1), (false, false));
+        assert_eq!(is_on_outer_edge(700, 500, &displays, 1), (false, false));
+
+        // Internal seam between left (x=-1) and main (x=0) at shared y=500
+        assert_eq!(is_on_outer_edge(-1, 500, &displays, 1), (false, false));
+        assert_eq!(is_on_outer_edge(0, 500, &displays, 1), (false, false));
+
+        // Staggered overhang: left display extends below main (y=982..1080),
+        // so x=-1 at y=1050 IS an outer right edge.
+        assert_eq!(is_on_outer_edge(-1, 1050, &displays, 1), (true, false));
+
+        // Far outer edges of the combined desktop
+        assert_eq!(is_on_outer_edge(-1920, 500, &displays, 1), (true, false));
+        assert_eq!(is_on_outer_edge(1511, 500, &displays, 1), (true, false));
+        assert_eq!(is_on_outer_edge(700, 0, &displays, 1), (false, true));
+        assert_eq!(is_on_outer_edge(700, 981, &displays, 1), (false, true));
+        assert_eq!(is_on_outer_edge(-1920, 0, &displays, 1), (true, true));
+    }
+
+    #[test]
+    fn local_delta_handles_negative_origin_bounds() {
+        let neg = Bounds {
+            x: -1920,
+            y: -1080,
+            width: 1920,
+            height: 1080,
+        };
+        // Normal motion in negative coordinates
+        assert_eq!(
+            local_delta((-500, -500), (-480, -510), (40, -20), neg),
+            (20, -10)
+        );
+        // Pinned on negative outer edges
+        assert_eq!(
+            local_delta((-1920, -500), (-1920, -500), (-25, 0), neg),
+            (-25, 0)
+        );
+        assert_eq!(local_delta((-1, -500), (-1, -500), (25, 0), neg), (25, 0));
+        assert_eq!(
+            local_delta((-500, -1080), (-500, -1080), (0, -25), neg),
+            (0, -25)
+        );
+        assert_eq!(local_delta((-500, -1), (-500, -1), (0, 25), neg), (0, 25));
+        // Moving inward from a negative edge does not use device fallback
+        assert_eq!(
+            local_delta((-1920, -500), (-1920, -500), (15, 0), neg),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn local_delta_displays_does_not_hand_off_at_internal_seam() {
+        let displays = [
+            DisplayRect {
+                x: -1920,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            DisplayRect {
+                x: 0,
+                y: 0,
+                w: 1512,
+                h: 982,
+            },
+        ];
+
+        // Pushing right at the internal seam (x=-1, y=500) must NOT fall back
+        // to device counts; only the far outer right edge (x=1511) should.
+        assert_eq!(
+            local_delta_displays((-1, 500), (-1, 500), (30, 0), &displays),
+            (0, 0)
+        );
+        assert_eq!(
+            local_delta_displays((0, 500), (0, 500), (-30, 0), &displays),
+            (0, 0)
+        );
+
+        // Far left and far right outer edges DO fall back to device counts.
+        assert_eq!(
+            local_delta_displays((-1920, 500), (-1920, 500), (-30, 0), &displays),
+            (-30, 0)
+        );
+        assert_eq!(
+            local_delta_displays((1511, 500), (1511, 500), (30, 0), &displays),
+            (30, 0)
+        );
+
+        // Staggered overhang edge on the taller left display DOES fall back.
+        assert_eq!(
+            local_delta_displays((-1, 1050), (-1, 1050), (30, 0), &displays),
+            (30, 0)
+        );
     }
 }
