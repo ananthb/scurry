@@ -154,7 +154,7 @@
             ${./assets/icon-128.png} ${./assets/icon-256.png} ${./assets/icon-512.png}
         '';
 
-        scurry-tray = (mkScurry {
+        scurry-tray-unwrapped = (mkScurry {
           pname = "scurry-tray";
           cargoBuildFlags = [ "-p" "scurry-tray" ];
         }).overrideAttrs (old: {
@@ -167,6 +167,25 @@
             cp $out/bin/scurry-tray "$app/Contents/MacOS/"
           '';
         });
+
+        # eframe dlopens libGL and the Wayland/X11 client libraries at runtime
+        # rather than linking them, so wrap the Nix Linux package with
+        # LD_LIBRARY_PATH while keeping `scurry-tray-unwrapped` clean for
+        # portable distro packages (.deb/.rpm/.tar.gz).
+        scurry-tray =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            pkgs.runCommand "scurry-tray-${cargoVersion}"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                meta = scurry-tray-unwrapped.meta;
+              }
+              ''
+                mkdir -p $out/bin
+                makeWrapper ${scurry-tray-unwrapped}/bin/scurry-tray $out/bin/scurry-tray \
+                  --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath linuxDeps}"
+              ''
+          else
+            scurry-tray-unwrapped;
       in
       {
         packages = {
@@ -176,25 +195,38 @@
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
           let
             arch = if system == "x86_64-linux" then "amd64" else "arm64";
+            distroInterp =
+              if system == "x86_64-linux" then
+                "/lib64/ld-linux-x86-64.so.2"
+              else
+                "/lib/ld-linux-aarch64.so.1";
 
-            # Nix bakes an RPATH into /nix/store. On a machine without Nix the
-            # loader follows it, finds nothing, and the binary dies before main.
-            # Stripping it makes these behave like any other distro binary.
-            # Shared by the tarball and the packages so neither can be shipped
-            # with the RPATH still in it.
+            # Nix bakes an RPATH and PT_INTERP pointing into /nix/store. On a
+            # machine without Nix the loader cannot find either and the binary
+            # dies before main. Stripping RPATH and resetting PT_INTERP to the
+            # standard distro dynamic linker makes these behave like ordinary
+            # distro binaries. Shared by the tarball and the packages so
+            # neither can be shipped with /nix/store references still in it.
             portableBins = pkgs.runCommand "scurry-bins-${arch}"
               { nativeBuildInputs = [ pkgs.patchelf ]; } ''
               mkdir -p $out
               cp ${scurry-ctl}/bin/scurry-ctl $out/
-              cp ${scurry-tray}/bin/scurry-tray $out/
+              cp ${scurry-tray-unwrapped}/bin/scurry-tray $out/
               chmod +w $out/scurry-ctl $out/scurry-tray
-              patchelf --remove-rpath $out/scurry-ctl
-              patchelf --remove-rpath $out/scurry-tray
-              if readelf -d $out/scurry-tray | grep -q 'R\(UN\)\?PATH'; then
-                echo "ERROR: RPATH survived in scurry-tray" >&2
-                readelf -d $out/scurry-tray | grep 'R\(UN\)\?PATH' >&2
-                exit 1
-              fi
+              for bin in $out/scurry-ctl $out/scurry-tray; do
+                patchelf --remove-rpath "$bin"
+                patchelf --set-interpreter "${distroInterp}" "$bin"
+                if readelf -d "$bin" | grep -q 'R\(UN\)\?PATH'; then
+                  echo "ERROR: RPATH survived in $bin" >&2
+                  readelf -d "$bin" | grep 'R\(UN\)\?PATH' >&2
+                  exit 1
+                fi
+                if patchelf --print-interpreter "$bin" | grep -q '/nix/store'; then
+                  echo "ERROR: /nix/store PT_INTERP survived in $bin" >&2
+                  patchelf --print-interpreter "$bin" >&2
+                  exit 1
+                fi
+              done
             '';
 
             # One nfpm config, built twice. nfpm maps the arch names itself, so
@@ -222,14 +254,23 @@
                   dst: /usr/bin/scurry-tray
                 - src: ${./packaging/scurry-tray.desktop}
                   dst: /usr/share/applications/scurry-tray.desktop
-                - src: ${./assets/icon-256.png}
-                  dst: /usr/share/icons/hicolor/256x256/apps/scurry.png
+                - src: ${./assets/icon-16.png}
+                  dst: /usr/share/icons/hicolor/16x16/apps/scurry.png
+                - src: ${./assets/icon-32.png}
+                  dst: /usr/share/icons/hicolor/32x32/apps/scurry.png
+                - src: ${./assets/icon-48.png}
+                  dst: /usr/share/icons/hicolor/48x48/apps/scurry.png
                 - src: ${./assets/icon-128.png}
                   dst: /usr/share/icons/hicolor/128x128/apps/scurry.png
+                - src: ${./assets/icon-256.png}
+                  dst: /usr/share/icons/hicolor/256x256/apps/scurry.png
+                - src: ${./assets/icon-512.png}
+                  dst: /usr/share/icons/hicolor/512x512/apps/scurry.png
                 # Without this the dongle is root-only on most distributions and
-                # the app silently finds nothing to talk to.
-                - src: ${./packaging/99-scurry-dongle.rules}
-                  dst: /usr/lib/udev/rules.d/99-scurry-dongle.rules
+                # the app silently finds nothing to talk to. Numbered 70 so it
+                # runs before systemd's 73-seat-late.rules.
+                - src: ${./packaging/70-scurry-dongle.rules}
+                  dst: /usr/lib/udev/rules.d/70-scurry-dongle.rules
             '';
 
             mkPackage = format: ext: pkgs.runCommand "scurry-${arch}.${ext}"
@@ -245,7 +286,7 @@
               mkdir -p scurry
               cp ${portableBins}/scurry-ctl ${portableBins}/scurry-tray scurry/
               cp ${./packaging/scurry-tray.desktop} scurry/scurry-tray.desktop
-              cp ${./packaging/99-scurry-dongle.rules} scurry/99-scurry-dongle.rules
+              cp ${./packaging/70-scurry-dongle.rules} scurry/70-scurry-dongle.rules
               cp ${./scurry.toml.example} scurry/scurry.toml.example
               cp ${./assets/icon-256.png} scurry/scurry.png
               tar -czf $out scurry
@@ -300,6 +341,11 @@
                   otool -l "$bin" | grep -A2 LC_RPATH >&2
                   exit 1
                 fi
+
+                # Re-sign ad-hoc after modifying load commands; Apple Silicon
+                # kills modified Mach-O binaries with SIGKILL (Code Signature
+                # Invalid) otherwise.
+                /usr/bin/codesign --force --sign - "$bin"
               done
 
               # Nothing else ships. The app registers its own login item from the

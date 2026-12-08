@@ -11,8 +11,9 @@
 //! rather than translated into a second protocol that could drift.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -198,10 +199,28 @@ fn kind_name(kind: u8) -> String {
         kind::GET_CONFIG => "a request for the layout".into(),
         kind::SET_CONFIG => "a layout write".into(),
         kind::GET_STATUS => "a status request".into(),
+        kind::GET_IDENTITY => "an identity request".into(),
         kind::PING => "a ping".into(),
         k => format!("a {k:#04x} request"),
     }
 }
+
+/// Bind a control socket at `path` with owner-only (`0600`) permissions.
+fn bind_socket(path: &Path) -> Result<UnixListener> {
+    // A socket left behind by a crashed daemon would make bind fail with
+    // "Address already in use" forever. Removing it first is safe because the
+    // daemon is the only writer, and a live one still holds the port anyway.
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("binding control socket at {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
+    Ok(listener)
+}
+
+/// Read timeout applied to accepted client connections so a stalled peer
+/// cannot pin a handler thread indefinitely. Longer than the 45s OTA timeout.
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Serve the control socket until the process exits.
 ///
@@ -212,48 +231,53 @@ fn kind_name(kind: u8) -> String {
 /// seconds, so a thread each costs nothing and needs no pool to manage.
 pub fn serve(dongle: Arc<Mutex<Dongle>>, state: Arc<DaemonState>) -> Result<()> {
     let path = socket_path();
-    // A socket left behind by a crashed daemon would make bind fail with
-    // "Address already in use" forever. Removing it first is safe because the
-    // daemon is the only writer, and a live one still holds the port anyway.
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
-        .with_context(|| format!("binding control socket at {}", path.display()))?;
+    let listener = bind_socket(&path)?;
     eprintln!("control socket: {}", path.display());
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(SERVER_READ_TIMEOUT));
         let dongle = Arc::clone(&dongle);
         let state = Arc::clone(&state);
         std::thread::spawn(move || {
-            // On error the connection used to just close, so the client saw
-            // EAGAIN reading a reply header that was never coming -- "Resource
-            // temporarily unavailable", which says nothing about what went
-            // wrong. Answer with a refusal instead, so the caller gets a
-            // reason.
-            // Until the client hangs up, not once: a caller that reuses its
-            // connection for a second request used to get a broken pipe,
-            // because the handler answered one and returned. Anything that
-            // wants to ask repeatedly -- a latency probe, a poller that does
-            // not want a fresh socket per tick -- needs the connection to
-            // outlive the request.
-            loop {
-                match handle(&stream, &dongle, &state) {
-                    Ok(Served::More) => continue,
-                    Ok(Served::Done) => break,
-                    Err(e) => {
-                        eprintln!("control socket client: {e}");
-                        let mut s = &stream;
-                        // Alternate form, so the client is told the whole chain
-                        // rather than just the outermost "reading request
-                        // payload".
-                        let _ = reply(&mut s, kind::ACK, &refusal(&format!("{e:#}")));
-                        break;
-                    }
-                }
-            }
+            serve_connection(&stream, |req_kind, req_payload| {
+                forward_to_dongle(req_kind, req_payload, &dongle, &state)
+            });
         });
     }
     Ok(())
+}
+
+fn serve_connection<F>(stream: &UnixStream, mut dispatch: F)
+where
+    F: FnMut(u8, &[u8]) -> Result<(u8, Vec<u8>)>,
+{
+    // On error the connection used to just close, so the client saw
+    // EAGAIN reading a reply header that was never coming -- "Resource
+    // temporarily unavailable", which says nothing about what went
+    // wrong. Answer with a refusal instead, so the caller gets a
+    // reason.
+    // Until the client hangs up, not once: a caller that reuses its
+    // connection for a second request used to get a broken pipe,
+    // because the handler answered one and returned. Anything that
+    // wants to ask repeatedly -- a latency probe, a poller that does
+    // not want a fresh socket per tick -- needs the connection to
+    // outlive the request.
+    loop {
+        match handle(stream, &mut dispatch) {
+            Ok(Served::More) => continue,
+            Ok(Served::Done) => break,
+            Err(e) => {
+                eprintln!("control socket client: {e}");
+                let mut s = stream;
+                // Alternate form, so the client is told the whole chain
+                // rather than just the outermost "reading request
+                // payload".
+                let _ = reply(&mut s, kind::ACK, &refusal(&format!("{e:#}")));
+                break;
+            }
+        }
+    }
 }
 
 /// An ACK the daemon itself produced, with the reason spelled out after the
@@ -305,14 +329,26 @@ enum Served {
     Done,
 }
 
-fn handle(stream: &UnixStream, dongle: &Arc<Mutex<Dongle>>, state: &DaemonState) -> Result<Served> {
+fn handle<F>(stream: &UnixStream, dispatch: &mut F) -> Result<Served>
+where
+    F: FnMut(u8, &[u8]) -> Result<(u8, Vec<u8>)>,
+{
     let mut stream = stream;
     let mut header = [0u8; HEADER_LEN];
-    // A clean hangup between requests is how a client says it is finished, not
-    // an error to report.
+    // A clean hangup (or idle read timeout) between requests is how a client
+    // finishes, not an error to report.
     match stream.read_exact(&mut header) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Served::Done),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(Served::Done);
+        }
         Err(e) => return Err(e).context("reading request header"),
     }
     let h = Header::decode(&header).map_err(|e| anyhow::anyhow!("bad request header: {e:?}"))?;
@@ -324,12 +360,24 @@ fn handle(stream: &UnixStream, dongle: &Arc<Mutex<Dongle>>, state: &DaemonState)
             .context("reading request payload")?;
     }
 
+    let (k, p) = dispatch(h.kind, &payload)?;
+    reply(&mut stream, k, &p)?;
+    Ok(Served::More)
+}
+
+fn forward_to_dongle(
+    req_kind: u8,
+    payload: &[u8],
+    dongle: &Arc<Mutex<Dongle>>,
+    state: &DaemonState,
+) -> Result<(u8, Vec<u8>)> {
     // Every request is for the dongle. Forward it and relay the answer.
-    let want = match h.kind {
+    let want = match req_kind {
         kind::GET_CONFIG => kind::CONFIG,
         kind::GET_STATUS => kind::STATUS,
         kind::GET_WIRELESS => kind::WIRELESS,
         kind::GET_FIRMWARE => kind::FIRMWARE,
+        kind::GET_IDENTITY => kind::IDENTITY,
         // A chunk is answered with progress rather than a bare ack, which is
         // what makes the reply double as flow control.
         kind::OTA_DATA => kind::OTA_STATUS,
@@ -341,22 +389,21 @@ fn handle(stream: &UnixStream, dongle: &Arc<Mutex<Dongle>>, state: &DaemonState)
     // slot before it answers, and OTA_END reads back and validates whatever
     // landed in it. Timing those out would abandon a perfectly good transfer
     // and, worse, report it as a failure.
-    let timeout = match h.kind {
+    let timeout = match req_kind {
         kind::OTA_BEGIN | kind::OTA_END => Duration::from_secs(30),
         _ => Duration::from_secs(3),
     };
-    let (k, p) = state.request(dongle, h.kind, &payload, want, timeout)?;
+    let (k, p) = state.request(dongle, req_kind, payload, want, timeout)?;
 
     // A stored layout puts the dongle's pointer at the centre of the local
     // screen, so the cursor has to be moved to meet it or the two disagree by
     // however far the cursor happened to be from the middle -- and that gap is
     // a handoff that fires before the pointer reaches the edge.
-    if h.kind == kind::SET_CONFIG && k == kind::ACK && p.first() == Some(&ack::OK) {
+    if req_kind == kind::SET_CONFIG && k == kind::ACK && p.first() == Some(&ack::OK) {
         crate::capture::resync_cursor();
     }
 
-    reply(&mut stream, k, &p)?;
-    Ok(Served::More)
+    Ok((k, p))
 }
 
 fn reply(stream: &mut &UnixStream, kind: u8, payload: &[u8]) -> Result<()> {
@@ -374,8 +421,11 @@ pub struct Client {
 
 impl Client {
     pub fn connect() -> Result<Self> {
-        let path = socket_path();
-        let stream = UnixStream::connect(&path).with_context(|| {
+        Self::connect_to(&socket_path())
+    }
+
+    pub fn connect_to(path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(path).with_context(|| {
             format!(
                 "connecting to {} (is `scurry-ctl run` going?)",
                 path.display()
@@ -516,5 +566,53 @@ mod tests {
         let body = refusal(&"é".repeat(MAX_PAYLOAD));
         assert!(body.len() <= MAX_PAYLOAD);
         assert!(std::str::from_utf8(&body[1..]).is_ok());
+    }
+
+    #[test]
+    fn socket_permissions_and_client_server_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "scurry-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scurry.sock");
+
+        let listener = bind_socket(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "control socket must be owner-only");
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            serve_connection(&stream, |req_kind, req_payload| match req_kind {
+                kind::PING => Ok((kind::PONG, req_payload.to_vec())),
+                kind::GET_STATUS => anyhow::bail!("dongle offline"),
+                other => Ok((kind::ACK, vec![other])),
+            });
+        });
+
+        let mut client = Client::connect_to(&path).unwrap();
+        // Persistent connection handles multiple sequential requests.
+        let (k, p) = client.request(kind::PING, b"hi").unwrap();
+        assert_eq!((k, p), (kind::PONG, b"hi".to_vec()));
+
+        let (k, p) = client.request(kind::GET_CONFIG, &[]).unwrap();
+        assert_eq!((k, p), (kind::ACK, vec![kind::GET_CONFIG]));
+
+        // A server-side error becomes an ACK carrying the reason.
+        let (k, p) = client.request(kind::GET_STATUS, &[]).unwrap();
+        assert_eq!(k, kind::ACK);
+        assert_eq!(p[0], ack::BAD_REQUEST);
+        assert!(ack_message(&p).contains("dongle offline"));
+
+        drop(client);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

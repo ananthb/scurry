@@ -11,6 +11,16 @@ use scurry_proto::MAX_PAYLOAD;
 
 use super::{encode, Framer, Message};
 
+/// Whether a serial port path looks like an Espressif USB Serial/JTAG dongle.
+///
+/// Espressif's USB Serial/JTAG appears as `usbmodem` on macOS and `ttyACM` on
+/// Linux. macOS exposes the same device twice (`/dev/cu.*` and `/dev/tty.*`);
+/// opening the `tty.*` side waits for carrier detect and hangs forever on USB
+/// CDC, so it is always excluded.
+pub fn is_dongle_port(name: &str) -> bool {
+    !name.contains("/tty.") && (name.contains("usbmodem") || name.contains("ttyACM"))
+}
+
 pub struct Serial {
     port: Box<dyn serialport::SerialPort>,
     path: String,
@@ -43,16 +53,14 @@ impl Serial {
         let mut candidates: Vec<String> = ports
             .into_iter()
             .map(|p| p.port_name)
-            .filter(|n| n.contains("usbmodem") || n.contains("ttyACM"))
+            .filter(|n| is_dongle_port(n))
             .collect();
 
-        // macOS exposes the same device twice, /dev/cu.* and /dev/tty.*. Opening
-        // the tty side waits for carrier detect and hangs forever on USB CDC,
-        // so prefer cu.* and never fall back to a tty.* twin.
+        // Prefer `/dev/cu.*` first when multiple ports are present.
         candidates.sort_by_key(|n| !n.contains("/cu."));
         candidates
             .into_iter()
-            .find(|n| !n.contains("/tty."))
+            .next()
             .context("no dongle found (looked for usbmodem/ttyACM)")
     }
 

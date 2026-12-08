@@ -197,3 +197,89 @@ pub(crate) fn encode(kind: u8, seq: u16, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(payload);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scurry_proto::kind;
+
+    #[test]
+    fn resyncs_past_garbage_and_false_magic() {
+        let mut f = Framer::default();
+        let mut logs = Vec::new();
+        let mut on_log = |l: &str| logs.push(l.to_string());
+
+        // Stray MAGIC with wrong version, then a real frame.
+        f.push(&[MAGIC, 0xFF, 0x01, 0x02]);
+        f.push(&encode(kind::PONG, 1, b"ok"));
+
+        let msg = f.take(&mut on_log).expect("expected PONG frame");
+        assert_eq!(msg.kind, kind::PONG);
+        assert_eq!(msg.payload, b"ok");
+        assert!(f.take(&mut on_log).is_none());
+    }
+
+    #[test]
+    fn reassembles_split_header_and_payload_byte_by_byte() {
+        let frame = encode(kind::FOCUS, 42, &[3, 4, 5]);
+        let mut f = Framer::default();
+        let mut logs = Vec::new();
+        let mut on_log = |l: &str| logs.push(l.to_string());
+
+        for &b in &frame[..frame.len() - 1] {
+            f.push(&[b]);
+            assert!(f.take(&mut on_log).is_none());
+        }
+        f.push(&frame[frame.len() - 1..]);
+        let msg = f.take(&mut on_log).expect("expected FOCUS frame");
+        assert_eq!(msg.kind, kind::FOCUS);
+        assert_eq!(msg.payload, vec![3, 4, 5]);
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn extracts_interleaved_log_lines_and_messages() {
+        let mut f = Framer::default();
+        let mut logs = Vec::new();
+
+        f.push(b"I (10) boot: ready\r\n");
+        f.push(&encode(kind::FOCUS, 1, &[1]));
+        f.push(b"I (20) ble: connected\n");
+        f.push(&encode(kind::PONG, 2, &[]));
+
+        let m1 = f
+            .take(&mut |l| logs.push(l.to_string()))
+            .expect("first message");
+        assert_eq!(m1.kind, kind::FOCUS);
+        assert_eq!(m1.payload, vec![1]);
+        assert_eq!(logs, vec!["I (10) boot: ready"]);
+
+        let m2 = f
+            .take(&mut |l| logs.push(l.to_string()))
+            .expect("second message");
+        assert_eq!(m2.kind, kind::PONG);
+        assert!(m2.payload.is_empty());
+        assert_eq!(logs, vec!["I (10) boot: ready", "I (20) ble: connected"]);
+    }
+
+    #[test]
+    fn buffers_partial_log_lines_until_newline() {
+        let mut f = Framer::default();
+        let mut logs = Vec::new();
+
+        // Long enough to exceed HEADER_LEN so the framer flushes skipped bytes
+        // into log_partial, but with no terminating newline yet.
+        f.push(b"partial line without newline ");
+        assert!(f.take(&mut |l| logs.push(l.to_string())).is_none());
+        assert!(logs.is_empty());
+
+        f.push(b"finishes here\n");
+        // Follow with a frame so all trailing bytes before the frame flush.
+        f.push(&encode(kind::PONG, 0, &[]));
+        let msg = f
+            .take(&mut |l| logs.push(l.to_string()))
+            .expect("expected PONG");
+        assert_eq!(msg.kind, kind::PONG);
+        assert_eq!(logs, vec!["partial line without newline finishes here"]);
+    }
+}

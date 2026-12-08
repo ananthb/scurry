@@ -56,7 +56,9 @@ in
       (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         app_src="${cfg.package}/Applications/scurry.app"
         app_dst="$HOME/Applications/scurry.app"
-        stamp="$app_dst/Contents/.scurry-store-path"
+        # Stored outside the app bundle so writing it after `codesign --deep`
+        # does not invalidate the bundle's code signature seal.
+        stamp="$HOME/.cache/scurry-store-path"
         if [ -d "$app_src" ]; then
           # Do nothing at all when scurry has not changed.
           #
@@ -118,6 +120,7 @@ in
 
           # Written last, so an interrupted or failed install is not recorded
           # as current and is retried on the next generation.
+          $DRY_RUN_CMD mkdir -p "$HOME/.cache"
           $DRY_RUN_CMD printf '%s' "${cfg.package}" > "$stamp"
           fi
         fi
@@ -166,20 +169,10 @@ in
       Install.WantedBy = [ "graphical-session.target" ];
     };
 
-    # Reuses the packaged entry so the launcher shows the same name and comment
-    # the distro packages do; only the binary path differs.
-    xdg.configFile."autostart/scurry-tray.desktop" =
-      lib.mkIf (cfg.autostart && pkgs.stdenv.hostPlatform.isLinux) {
-        text = builtins.replaceStrings
-          [ "Exec=scurry-tray" ]
-          [ "Exec=${cfg.package}/bin/scurry-tray" ]
-          (builtins.readFile ../packaging/scurry-tray.desktop);
-      };
-
     warnings = lib.optional (cfg.enable && pkgs.stdenv.hostPlatform.isLinux) ''
       scurry needs read/write access to the dongle's USB serial device. This is
       a system-level permission that home-manager cannot grant: install
-      packaging/99-scurry-dongle.rules to /etc/udev/rules.d, or add yourself to
+      packaging/70-scurry-dongle.rules to /etc/udev/rules.d, or add yourself to
       the dialout group. Without it scurry will find no dongle.
     '';
   };

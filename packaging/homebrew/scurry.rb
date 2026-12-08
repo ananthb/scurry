@@ -1,5 +1,6 @@
 cask "scurry" do
   version :latest
+  sha256 :no_check
 
   on_arm do
     url "https://github.com/ananthb/scurry/releases/latest/download/scurry-macos-arm64.dmg"

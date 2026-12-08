@@ -42,3 +42,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # a bad update over the air is unrecoverable without physically fetching the
 # dongle, which is the one situation the wireless link exists to avoid.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# 1ms FreeRTOS tick so the reader task can poll USB with a 1-2ms timeout
+# without delaying incoming BLE GATT controller frames by 10ms.
+CONFIG_FREERTOS_HZ=1000
