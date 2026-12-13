@@ -123,7 +123,7 @@ impl eframe::App for SettingsApp {
                     // of this window are for.
                     if self.firmware_unchecked {
                         self.firmware_unchecked = false;
-                        self.firmware.refresh();
+                        self.firmware.refresh(ctx);
                     }
                     self.tab = Tab::Firmware;
                 }
@@ -166,16 +166,26 @@ impl eframe::App for SettingsApp {
                 if ui.button("Reload").clicked() {
                     self.load();
                 }
-                if ui.button("Add screen").clicked() {
+                let can_add = self.screens.len() < scurry_proto::MAX_SCREENS;
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add screen"))
+                    .clicked()
+                {
                     // Next free node id, so a new row is usable without the
                     // user working out which slots are taken.
                     let node = (1..=4u8)
                         .find(|n| !self.screens.iter().any(|s| s.node == *n))
                         .unwrap_or(1);
+                    let x = self
+                        .screens
+                        .iter()
+                        .map(|s| s.x.saturating_add(s.width))
+                        .max()
+                        .unwrap_or(0);
                     self.screens.push(ScreenConfig {
                         name: format!("machine {node}"),
                         node,
-                        x: 0,
+                        x,
                         y: 0,
                         width: 1920,
                         height: 1080,
@@ -197,6 +207,7 @@ impl eframe::App for SettingsApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut remove = None;
+                let used_nodes: Vec<u8> = self.screens.iter().map(|s| s.node).collect();
                 for (i, screen) in self.screens.iter_mut().enumerate() {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
@@ -205,9 +216,20 @@ impl eframe::App for SettingsApp {
                                 egui::TextEdit::singleline(&mut screen.name).desired_width(140.0),
                             );
                             ui.label("Node");
-                            ui.add(egui::DragValue::new(&mut screen.node).range(0..=4));
                             if screen.node == 0 {
+                                ui.monospace("0");
                                 ui.label("(this machine)");
+                            } else {
+                                let prev = screen.node;
+                                ui.add(egui::DragValue::new(&mut screen.node).range(1..=4));
+                                if screen.node != prev
+                                    && used_nodes
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(j, &n)| j != i && n == screen.node)
+                                {
+                                    screen.node = prev;
+                                }
                             }
                             // Node 0 is the controller's own screen; a layout
                             // without one is rejected, so do not offer to
@@ -239,10 +261,17 @@ impl eframe::App for SettingsApp {
                             });
                         }
                         if screen.node != 0 {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let mut input = screen.input.clone().unwrap_or_default();
                                 let mut swap = input.modifiers.as_deref() == Some("swap-gui-ctrl");
-                                let before = (swap, input.mouse_scale, input.natural_scroll);
+                                let before = (
+                                    swap,
+                                    input.mouse_scale,
+                                    input.natural_scroll,
+                                    input.invert_x,
+                                    input.invert_y,
+                                    input.swap_buttons,
+                                );
 
                                 ui.label("Input");
                                 ui.checkbox(&mut swap, "Cmd → Ctrl").on_hover_text(
@@ -250,6 +279,9 @@ impl eframe::App for SettingsApp {
                                          on a PC-style target.",
                                 );
                                 ui.checkbox(&mut input.natural_scroll, "Invert scroll");
+                                ui.checkbox(&mut input.invert_x, "Invert X");
+                                ui.checkbox(&mut input.invert_y, "Invert Y");
+                                ui.checkbox(&mut input.swap_buttons, "Swap buttons");
                                 let mut scale = input.mouse_scale.unwrap_or(100);
                                 ui.label("Speed");
                                 ui.add(
@@ -258,7 +290,15 @@ impl eframe::App for SettingsApp {
 
                                 input.mouse_scale = (scale != 100).then_some(scale);
                                 input.modifiers = swap.then(|| "swap-gui-ctrl".to_string());
-                                if before != (swap, input.mouse_scale, input.natural_scroll) {
+                                let after = (
+                                    swap,
+                                    input.mouse_scale,
+                                    input.natural_scroll,
+                                    input.invert_x,
+                                    input.invert_y,
+                                    input.swap_buttons,
+                                );
+                                if before != after {
                                     // Drop the whole table once it says nothing,
                                     // so the stored config stays minimal.
                                     let empty = !swap

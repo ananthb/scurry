@@ -27,8 +27,9 @@ fn main() -> anyhow::Result<()> {
   --settings             open the settings window
   --print-desktop-entry  print the XDG desktop entry
 
-The tray talks to `scurry-ctl run` over a local socket. The daemon holds the
-dongle's serial port exclusively, so nothing else can open it directly."
+The tray owns the dongle, captures input, and serves the local control socket
+so `--settings` and `scurry-ctl` can reach it without contending for the serial
+port."
             );
             Ok(())
         }

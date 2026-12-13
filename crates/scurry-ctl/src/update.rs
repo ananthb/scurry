@@ -338,4 +338,122 @@ mod tests {
         assert!(!is_newer("v0.2.0", "g1a2b3c4"));
         assert!(!is_newer("dirty", "v0.1.0"));
     }
+
+    struct MockLink {
+        begin_ack: u8,
+        end_ack: u8,
+        fail_chunk_at: Option<u32>,
+        received: Vec<u8>,
+        aborted: bool,
+        expected_len: u32,
+        expected_sha: [u8; 32],
+    }
+
+    impl MockLink {
+        fn ok() -> Self {
+            Self {
+                begin_ack: ack::OK,
+                end_ack: ack::OK,
+                fail_chunk_at: None,
+                received: Vec::new(),
+                aborted: false,
+                expected_len: 0,
+                expected_sha: [0; 32],
+            }
+        }
+    }
+
+    impl Link for MockLink {
+        fn request(&mut self, req_kind: u8, payload: &[u8], want: u8) -> Result<Vec<u8>> {
+            match req_kind {
+                kind::OTA_BEGIN => {
+                    assert_eq!(want, kind::ACK);
+                    let begin = OtaBegin::decode(payload).expect("valid OtaBegin");
+                    self.expected_len = begin.len;
+                    self.expected_sha = begin.sha256;
+                    Ok(vec![self.begin_ack])
+                }
+                kind::OTA_DATA => {
+                    assert_eq!(want, kind::OTA_STATUS);
+                    let (offset, data) =
+                        scurry_proto::OtaChunk::decode(payload).expect("valid OtaChunk");
+                    if self.fail_chunk_at == Some(offset) {
+                        bail!("not authorised");
+                    }
+                    assert_eq!(offset as usize, self.received.len());
+                    self.received.extend_from_slice(data);
+                    let st = OtaStatus {
+                        received: self.received.len() as u32,
+                        state: scurry_proto::ota_state::RECEIVING,
+                    };
+                    let mut out = vec![0u8; OtaStatus::WIRE_LEN];
+                    st.encode_into(&mut out);
+                    Ok(out)
+                }
+                kind::OTA_END => {
+                    assert_eq!(want, kind::ACK);
+                    Ok(vec![self.end_ack])
+                }
+                kind::OTA_ABORT => {
+                    assert_eq!(want, kind::ACK);
+                    self.aborted = true;
+                    Ok(vec![ack::OK])
+                }
+                other => bail!("unexpected request kind {other:#04x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn flash_happy_path_transfers_multi_chunk_image() {
+        let mut image = vec![0x42u8; OTA_CHUNK_MAX * 2 + 17];
+        image[0] = 0xE9;
+        let mut link = MockLink::ok();
+        let mut steps = Vec::new();
+
+        flash(&mut link, &image, &mut |sent, total| {
+            steps.push((sent, total));
+        })
+        .unwrap();
+
+        assert_eq!(link.received, image);
+        assert_eq!(link.expected_len, image.len() as u32);
+        assert_eq!(link.expected_sha, <[u8; 32]>::from(Sha256::digest(&image)));
+        assert!(!link.aborted);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps.last().copied(),
+            Some((image.len() as u32, image.len() as u32))
+        );
+    }
+
+    #[test]
+    fn flash_reports_ack_errors_and_aborts_on_chunk_failure() {
+        let mut image = vec![0x11u8; OTA_CHUNK_MAX + 10];
+        image[0] = 0xE9;
+
+        // Refused at OTA_BEGIN
+        let mut link = MockLink::ok();
+        link.begin_ack = ack::NOT_PERMITTED;
+        let err = flash(&mut link, &image, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("not authorised"), "{err:#}");
+
+        // Failure mid-transfer sends OTA_ABORT
+        let mut link = MockLink::ok();
+        link.fail_chunk_at = Some(OTA_CHUNK_MAX as u32);
+        let err = flash(&mut link, &image, &mut |_, _| {}).unwrap_err();
+        assert!(link.aborted, "mid-transfer error must send OTA_ABORT");
+        assert!(format!("{err:#}").contains("not authorised"), "{err:#}");
+
+        // Refused at OTA_END
+        let mut link = MockLink::ok();
+        link.end_ack = ack::OTA_FAILED;
+        let err = flash(&mut link, &image, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("update failed"), "{err:#}");
+
+        // Non-ESP32 image rejected before touching the link
+        let mut link = MockLink::ok();
+        assert!(flash(&mut link, b"not-esp32", &mut |_, _| {}).is_err());
+        assert_eq!(link.expected_len, 0);
+    }
 }

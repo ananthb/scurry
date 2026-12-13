@@ -409,8 +409,7 @@ fn probe() -> Result<()> {
         return Ok(());
     }
     for p in &ports {
-        let is_dongle = (p.port_name.contains("usbmodem") || p.port_name.contains("ttyACM"))
-            && !p.port_name.contains("/tty.");
+        let is_dongle = scurry_ctl::transport::serial::is_dongle_port(&p.port_name);
         println!(
             "{}{}",
             p.port_name,
@@ -507,11 +506,7 @@ fn status() -> Result<()> {
         let addr = if s.bda == [0u8; 6] {
             "-".to_string()
         } else {
-            s.bda
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(":")
+            scurry_proto::format_bda(s.bda)
         };
         // Node ids are slot + 1; node 0 is the controller's own screen.
         println!(
@@ -547,13 +542,6 @@ fn set_config(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn format_bda(bda: [u8; 6]) -> String {
-    bda.iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
 /// Show which controllers are authorised, and which one has the wheel.
 fn wireless() -> Result<()> {
     let msg = open_link()?.request(kind::GET_WIRELESS, &[], kind::WIRELESS)?;
@@ -576,7 +564,7 @@ fn wireless() -> Result<()> {
             } else {
                 "authorised"
             };
-            println!("{:<20} {state}", format_bda(*bda));
+            println!("{:<20} {state}", scurry_proto::format_bda(*bda));
         }
     }
 

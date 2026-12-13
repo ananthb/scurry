@@ -127,12 +127,7 @@ pub fn parse_bda(text: &str) -> Result<[u8; 6]> {
     Ok(out)
 }
 
-pub fn format_bda(bda: [u8; 6]) -> String {
-    bda.iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
+pub use scurry_proto::format_bda;
 
 impl Config {
     pub fn load(path: &str) -> Result<Self> {

@@ -11,10 +11,10 @@
 //! that would otherwise be doing it -- the window would be frozen for the whole
 //! update, which is exactly the period somebody most wants to see progress.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 use eframe::egui;
-use scurry_ctl::ipc::Client;
+use scurry_ctl::ipc::{ack_message, Client};
 use scurry_ctl::provision;
 use scurry_ctl::update::{self, Release};
 use scurry_proto::FirmwareInfo;
@@ -29,13 +29,21 @@ impl update::Link for SocketLink {
             return Ok(p);
         }
         if k == scurry_proto::kind::ACK {
-            // Hand the ack back rather than turning it into an error here: the
-            // update module knows which codes mean what for each step, and
-            // "not authorised" deserves a better sentence than a number.
-            return Ok(p);
+            anyhow::bail!("{}", ack_message(&p));
         }
         anyhow::bail!("the app answered with a {k:#04x} message")
     }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct RefreshResult {
+    blank_ports: Vec<provision::Candidate>,
+    info: Option<FirmwareInfo>,
+    latest: Option<Release>,
+    check_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +66,8 @@ pub struct FirmwarePane {
     check_error: Option<String>,
     local_path: String,
     progress: Arc<Mutex<Progress>>,
+    refresh_rx: Option<mpsc::Receiver<RefreshResult>>,
+    rescan_rx: Option<mpsc::Receiver<Vec<provision::Candidate>>>,
 }
 
 impl Default for FirmwarePane {
@@ -69,6 +79,8 @@ impl Default for FirmwarePane {
             check_error: None,
             local_path: String::new(),
             progress: Arc::new(Mutex::new(Progress::Idle)),
+            refresh_rx: None,
+            rescan_rx: None,
         }
     }
 }
@@ -76,75 +88,147 @@ impl Default for FirmwarePane {
 impl FirmwarePane {
     fn busy(&self) -> bool {
         matches!(
-            *self.progress.lock().unwrap(),
+            *lock_unpoisoned(&self.progress),
             Progress::Working(_) | Progress::Sending { .. }
         )
     }
 
-    /// Ask the dongle what it runs, and GitHub what it could run.
-    pub fn refresh(&mut self) {
+    fn refreshing(&self) -> bool {
+        self.refresh_rx.is_some()
+    }
+
+    /// Ask the dongle what it runs, and GitHub what it could run, on a
+    /// background thread so the UI never freezes.
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        if self.refresh_rx.is_some() {
+            return;
+        }
         self.check_error = None;
-        self.rescan_ports();
-        match Client::connect().and_then(|c| {
-            let mut link = SocketLink(c);
-            update::firmware_info(&mut link)
-        }) {
-            Ok(info) => self.info = Some(info),
-            Err(e) => {
-                self.info = None;
-                self.check_error = Some(format!("Could not ask the dongle: {e}"));
-                return;
-            }
-        }
-        match update::latest_release() {
-            Ok(r) => self.latest = Some(r),
-            Err(e) => self.check_error = Some(format!("Could not check for releases: {e}")),
-        }
-    }
-
-    /// Look for boards that are not already running scurry.
-    fn rescan_ports(&mut self) {
-        self.blank_ports = provision::candidates().unwrap_or_default();
-    }
-
-    fn start(&mut self, source: Source) {
-        let progress = Arc::clone(&self.progress);
-        *progress.lock().unwrap() = Progress::Working("Preparing…".into());
+        let (tx, rx) = mpsc::channel();
+        self.refresh_rx = Some(rx);
+        let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            let blank_ports = provision::candidates().unwrap_or_default();
+            let mut info = None;
+            let mut latest = None;
+            let mut check_error = None;
+
+            match Client::connect().and_then(|c| {
+                let mut link = SocketLink(c);
+                update::firmware_info(&mut link)
+            }) {
+                Ok(i) => {
+                    info = Some(i);
+                    match update::latest_release() {
+                        Ok(r) => latest = Some(r),
+                        Err(e) => check_error = Some(format!("Could not check for releases: {e}")),
+                    }
+                }
+                Err(e) => {
+                    check_error = Some(format!("Could not ask the dongle: {e}"));
+                }
+            }
+
+            let _ = tx.send(RefreshResult {
+                blank_ports,
+                info,
+                latest,
+                check_error,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Look for boards that are not already running scurry, off the UI thread.
+    fn rescan_ports(&mut self, ctx: &egui::Context) {
+        if self.rescan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.rescan_rx = Some(rx);
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let ports = provision::candidates().unwrap_or_default();
+            let _ = tx.send(ports);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_background(&mut self) {
+        if let Some(rx) = &self.refresh_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.blank_ports = res.blank_ports;
+                    self.info = res.info;
+                    if res.latest.is_some() {
+                        self.latest = res.latest;
+                    }
+                    self.check_error = res.check_error;
+                    self.refresh_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.refresh_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.rescan_rx {
+            match rx.try_recv() {
+                Ok(ports) => {
+                    self.blank_ports = ports;
+                    self.rescan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rescan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn start(&mut self, source: Source, ctx: &egui::Context) {
+        let progress = Arc::clone(&self.progress);
+        let ctx = ctx.clone();
+        *lock_unpoisoned(&progress) = Progress::Working("Preparing…".into());
+        ctx.request_repaint();
+
+        std::thread::spawn(move || {
+            let set = |p: Progress| {
+                *lock_unpoisoned(&progress) = p;
+                ctx.request_repaint();
+            };
+
             let provisioning = matches!(source, Source::Provision { .. });
             let result = (|| -> anyhow::Result<()> {
                 if let Source::Provision { port, file } = source {
                     let image = match file {
                         Some(path) => {
-                            *progress.lock().unwrap() =
-                                Progress::Working("Reading the image…".into());
+                            set(Progress::Working("Reading the image…".into()));
                             std::fs::read(&path)
                                 .map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
                         }
                         None => {
-                            *progress.lock().unwrap() =
-                                Progress::Working("Finding the latest release…".into());
+                            set(Progress::Working("Finding the latest release…".into()));
                             let rel = update::latest_release()?;
-                            *progress.lock().unwrap() =
-                                Progress::Working(format!("Downloading {}…", rel.tag));
+                            set(Progress::Working(format!("Downloading {}…", rel.tag)));
                             update::download_factory(&rel)?
                         }
                     };
                     provision::provision(&port, &image, &mut |sent, total| {
-                        *progress.lock().unwrap() = Progress::Sending { sent, total };
+                        set(Progress::Sending { sent, total });
                     })?;
                     return Ok(());
                 }
 
                 let image = match source {
                     Source::Release(rel) => {
-                        *progress.lock().unwrap() =
-                            Progress::Working(format!("Downloading {}…", rel.tag));
+                        set(Progress::Working(format!("Downloading {}…", rel.tag)));
                         update::download_firmware(&rel)?
                     }
                     Source::File(path) => {
-                        *progress.lock().unwrap() = Progress::Working("Reading the image…".into());
+                        set(Progress::Working("Reading the image…".into()));
                         std::fs::read(&path).map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
                     }
                     Source::Provision { .. } => unreachable!("handled above"),
@@ -155,12 +239,12 @@ impl FirmwarePane {
                 c.set_timeout(std::time::Duration::from_secs(45))?;
                 let mut link = SocketLink(c);
                 update::flash(&mut link, &image, &mut |sent, total| {
-                    *progress.lock().unwrap() = Progress::Sending { sent, total };
+                    set(Progress::Sending { sent, total });
                 })?;
                 Ok(())
             })();
 
-            *progress.lock().unwrap() = match result {
+            set(match result {
                 Ok(()) if provisioning => Progress::Done(
                     "Flashed. The board is rebooting into scurry for the first time.".into(),
                 ),
@@ -168,7 +252,7 @@ impl FirmwarePane {
                     "Installed. The dongle is rebooting into the new firmware.".into(),
                 ),
                 Err(e) => Progress::Failed(format!("{e}")),
-            };
+            });
         });
     }
 
@@ -178,14 +262,21 @@ impl FirmwarePane {
     /// not. A blank board cannot be updated over the protocol — it has no
     /// partition table and nothing that answers — so this writes the whole
     /// layout over the ROM bootloader instead.
-    fn provision_ui(&mut self, ui: &mut egui::Ui) {
+    fn provision_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.separator();
 
         if self.blank_ports.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("No new board plugged in.");
-                if ui.button("Look again").clicked() {
-                    self.rescan_ports();
+                let scanning = self.rescan_rx.is_some();
+                if ui
+                    .add_enabled(!scanning, egui::Button::new("Look again"))
+                    .clicked()
+                {
+                    self.rescan_ports(ctx);
+                }
+                if scanning {
+                    ui.spinner();
                 }
             });
             return;
@@ -212,16 +303,18 @@ impl FirmwarePane {
         }
 
         ui.weak(
-            "This erases the board: a dongle already in service loses its bonds and layout.              Uses the local image above when one is given, otherwise the latest release.",
+            "This erases the board: a dongle already in service loses its bonds and layout. Uses the local image above when one is given, otherwise the latest release.",
         );
 
         if let Some(port) = chosen {
             let file = (!local.is_empty()).then_some(local);
-            self.start(Source::Provision { port, file });
+            self.start(Source::Provision { port, file }, ctx);
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.poll_background();
+
         ui.heading("Firmware");
 
         // A dropped file is the quickest way to install something you just
@@ -235,17 +328,27 @@ impl FirmwarePane {
             self.local_path = path;
         }
 
-        match &self.info {
+        let refreshing = self.refreshing();
+        if refreshing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking dongle and releases…");
+            });
+        }
+
+        let ota_capable = match &self.info {
             None => {
-                ui.label(
-                    self.check_error
-                        .clone()
-                        .unwrap_or_else(|| "Not connected to a dongle.".into()),
-                );
-                if ui.button("Check again").clicked() {
-                    self.refresh();
+                if !refreshing {
+                    ui.label(
+                        self.check_error
+                            .clone()
+                            .unwrap_or_else(|| "Not connected to a dongle.".into()),
+                    );
+                    if ui.button("Check again").clicked() {
+                        self.refresh(ctx);
+                    }
                 }
-                self.provision_ui(ui);
+                self.provision_ui(ui, ctx);
                 self.progress_ui(ui, ctx);
                 return;
             }
@@ -270,81 +373,83 @@ impl FirmwarePane {
                         "This build has a single app slot, so it has nowhere to put a second \
                          image. Flash it once over the cable; after that it can update itself.",
                     );
-                    return;
+                }
+                info.ota_capable
+            }
+        };
+
+        if ota_capable {
+            let running = self
+                .info
+                .as_ref()
+                .map(|i| i.version_str().to_string())
+                .unwrap_or_default();
+            let busy = self.busy();
+
+            ui.separator();
+
+            match self.latest.clone() {
+                Some(rel) if update::is_newer(&rel.tag, &running) => {
+                    ui.label(format!("{} is available.", rel.tag));
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Install update"))
+                        .clicked()
+                    {
+                        self.start(Source::Release(rel), ctx);
+                    }
+                }
+                Some(rel) => {
+                    ui.label(format!("Up to date. Latest release is {}.", rel.tag));
+                    // Reinstalling the same version is how somebody recovers from a
+                    // half-finished update, so it stays available rather than being
+                    // hidden behind "you don't need this".
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Reinstall"))
+                        .clicked()
+                    {
+                        self.start(Source::Release(rel), ctx);
+                    }
+                }
+                None => {
+                    ui.label(
+                        self.check_error
+                            .clone()
+                            .unwrap_or_else(|| "Release not checked yet.".into()),
+                    );
+                    if ui
+                        .add_enabled(!busy && !refreshing, egui::Button::new("Check for updates"))
+                        .clicked()
+                    {
+                        self.refresh(ctx);
+                    }
                 }
             }
-        }
 
-        let running = self
-            .info
-            .as_ref()
-            .map(|i| i.version_str().to_string())
-            .unwrap_or_default();
-        let busy = self.busy();
-
-        ui.separator();
-
-        match self.latest.clone() {
-            Some(rel) if update::is_newer(&rel.tag, &running) => {
-                ui.label(format!("{} is available.", rel.tag));
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Install update"))
-                    .clicked()
-                {
-                    self.start(Source::Release(rel));
-                }
-            }
-            Some(rel) => {
-                ui.label(format!("Up to date. Latest release is {}.", rel.tag));
-                // Reinstalling the same version is how somebody recovers from a
-                // half-finished update, so it stays available rather than being
-                // hidden behind "you don't need this".
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Reinstall"))
-                    .clicked()
-                {
-                    self.start(Source::Release(rel));
-                }
-            }
-            None => {
-                ui.label(
-                    self.check_error
-                        .clone()
-                        .unwrap_or_else(|| "Release not checked yet.".into()),
+            ui.separator();
+            ui.label("Or install a local image — drag a .bin onto this window, or type its path:");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.local_path)
+                        .hint_text("scurry-dongle-esp32c3.bin")
+                        .desired_width(320.0),
                 );
+                let ready = !busy && !self.local_path.trim().is_empty();
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Check for updates"))
+                    .add_enabled(ready, egui::Button::new("Install file"))
                     .clicked()
                 {
-                    self.refresh();
+                    self.start(Source::File(self.local_path.trim().to_string()), ctx);
                 }
-            }
+            });
         }
 
-        ui.separator();
-        ui.label("Or install a local image — drag a .bin onto this window, or type its path:");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.local_path)
-                    .hint_text("scurry-dongle-esp32c3.bin")
-                    .desired_width(320.0),
-            );
-            let ready = !busy && !self.local_path.trim().is_empty();
-            if ui
-                .add_enabled(ready, egui::Button::new("Install file"))
-                .clicked()
-            {
-                self.start(Source::File(self.local_path.trim().to_string()));
-            }
-        });
-
-        self.provision_ui(ui);
+        self.provision_ui(ui, ctx);
 
         self.progress_ui(ui, ctx);
     }
 
     fn progress_ui(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let progress = self.progress.lock().unwrap().clone();
+        let progress = lock_unpoisoned(&self.progress).clone();
         match progress {
             Progress::Idle => {}
             Progress::Working(msg) => {

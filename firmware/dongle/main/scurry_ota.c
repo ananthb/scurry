@@ -26,6 +26,10 @@ static uint32_t s_expect_len;
 static uint32_t s_received;
 static uint8_t  s_expect_sha[32];
 static uint8_t  s_state = SCURRY_OTA_IDLE;
+static int64_t  s_last_activity_us;
+
+static esp_timer_handle_t     s_self_check_timer;
+static scurry_ota_health_cb_t s_health_cb;
 
 /* How long the firmware must stay up before it is considered worth keeping.
  *
@@ -34,7 +38,11 @@ static uint8_t  s_state = SCURRY_OTA_IDLE;
  * updating over the air is left waiting to find out. The failures this catches
  * are the ones that happen at once; a bug that takes an hour to show is not
  * something a bootloader timer was ever going to save anyone from. */
-#define SCURRY_OTA_SELF_CHECK_S 20
+#define SCURRY_OTA_SELF_CHECK_S   20
+/* Abort an in-flight OTA if no chunks arrive for this long. */
+#define SCURRY_OTA_RX_TIMEOUT_S   30
+/* Auto-clear SCURRY_OTA_FAILED so the OLED does not stay stuck on FAILED. */
+#define SCURRY_OTA_FAILED_CLEAR_S 10
 
 bool scurry_ota_supported(void)
 {
@@ -76,11 +84,21 @@ void scurry_ota_mark_valid(void)
 static void self_check_fired(void *arg)
 {
     (void)arg;
+    esp_timer_handle_t t = s_self_check_timer;
+    s_self_check_timer = NULL;
+    if (t != NULL) {
+        esp_timer_delete(t);
+    }
+    if (s_health_cb != NULL && !s_health_cb()) {
+        ESP_LOGE(TAG, "self check failed: core subsystems not healthy; leaving image unconfirmed for rollback");
+        return;
+    }
     scurry_ota_mark_valid();
 }
 
-void scurry_ota_start_self_check(void)
+void scurry_ota_start_self_check(scurry_ota_health_cb_t is_healthy)
 {
+    s_health_cb = is_healthy;
     if (!scurry_ota_pending_verify()) {
         return;
     }
@@ -90,16 +108,29 @@ void scurry_ota_start_self_check(void)
         .callback = self_check_fired,
         .name = "scurry_ota_ok",
     };
-    esp_timer_handle_t t;
-    if (esp_timer_create(&args, &t) != ESP_OK) {
+    if (esp_timer_create(&args, &s_self_check_timer) != ESP_OK) {
+        s_self_check_timer = NULL;
         /* Without a timer the image would never confirm itself and every
            reset would roll it back -- worse than not having rollback at all.
-           Confirm now and lose the probation rather than the firmware. */
-        ESP_LOGW(TAG, "no timer for the self check; confirming immediately");
-        scurry_ota_mark_valid();
+           Confirm now only if core subsystems are already healthy. */
+        if (s_health_cb == NULL || s_health_cb()) {
+            ESP_LOGW(TAG, "no timer for the self check; confirming immediately");
+            scurry_ota_mark_valid();
+        } else {
+            ESP_LOGE(TAG, "no timer for the self check and subsystems not healthy; leaving unconfirmed");
+        }
         return;
     }
-    esp_timer_start_once(t, (uint64_t)SCURRY_OTA_SELF_CHECK_S * 1000000);
+    if (esp_timer_start_once(s_self_check_timer, (uint64_t)SCURRY_OTA_SELF_CHECK_S * 1000000) != ESP_OK) {
+        esp_timer_delete(s_self_check_timer);
+        s_self_check_timer = NULL;
+        if (s_health_cb == NULL || s_health_cb()) {
+            ESP_LOGW(TAG, "could not start self check timer; confirming immediately");
+            scurry_ota_mark_valid();
+        } else {
+            ESP_LOGE(TAG, "could not start self check timer and subsystems not healthy; leaving unconfirmed");
+        }
+    }
 }
 
 static void ota_reset(uint8_t state)
@@ -113,6 +144,7 @@ static void ota_reset(uint8_t state)
     s_received = 0;
     s_expect_len = 0;
     s_state = state;
+    s_last_activity_us = esp_timer_get_time();
 }
 
 uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32])
@@ -130,14 +162,23 @@ uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32])
     s_target = esp_ota_get_next_update_partition(NULL);
     if (s_target == NULL) {
         ESP_LOGE(TAG, "no second slot: this layout cannot take an update");
-        s_state = SCURRY_OTA_FAILED;
+        ota_reset(SCURRY_OTA_FAILED);
         return ACK_BAD_REQUEST;
     }
     if (len == 0 || len > s_target->size) {
         ESP_LOGE(TAG, "image is %lu bytes, slot holds %lu",
                  (unsigned long)len, (unsigned long)s_target->size);
-        s_state = SCURRY_OTA_FAILED;
+        ota_reset(SCURRY_OTA_FAILED);
         return ACK_BAD_REQUEST;
+    }
+
+    /* If the running image is still on probation, esp_ota_begin() fails with
+       ESP_ERR_OTA_ROLLBACK_INVALID_STATE because writing the inactive slot
+       destroys the rollback image. Confirm the running image first so an
+       update immediately after boot succeeds cleanly. */
+    if (scurry_ota_pending_verify()) {
+        ESP_LOGW(TAG, "confirming pending running image before starting a new OTA");
+        scurry_ota_mark_valid();
     }
 
     /* Erases the slot, which takes a moment and is why the digest was checked
@@ -145,7 +186,7 @@ uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32])
     esp_err_t err = esp_ota_begin(s_target, len, &s_handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin: %s", esp_err_to_name(err));
-        s_state = SCURRY_OTA_FAILED;
+        ota_reset(SCURRY_OTA_FAILED);
         return ACK_OTA_FAILED;
     }
 
@@ -153,7 +194,7 @@ uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32])
     if (mbedtls_sha256_starts(&s_sha, 0) != 0) {
         mbedtls_sha256_free(&s_sha);
         esp_ota_abort(s_handle);
-        s_state = SCURRY_OTA_FAILED;
+        ota_reset(SCURRY_OTA_FAILED);
         return ACK_OTA_FAILED;
     }
     s_sha_live = true;
@@ -162,6 +203,7 @@ uint8_t scurry_ota_begin(uint32_t len, const uint8_t sha256[32])
     s_expect_len = len;
     s_received = 0;
     s_state = SCURRY_OTA_RECEIVING;
+    s_last_activity_us = esp_timer_get_time();
     ESP_LOGI(TAG, "receiving %lu bytes into %s", (unsigned long)len, s_target->label);
     return ACK_OK;
 }
@@ -198,6 +240,7 @@ uint8_t scurry_ota_write(uint32_t offset, const uint8_t *data, size_t len)
     }
     mbedtls_sha256_update(&s_sha, data, len);
     s_received += len;
+    s_last_activity_us = esp_timer_get_time();
     return ACK_OK;
 }
 
@@ -259,6 +302,24 @@ void scurry_ota_abort(void)
         ESP_LOGW(TAG, "transfer abandoned at %lu bytes", (unsigned long)s_received);
     }
     ota_reset(SCURRY_OTA_IDLE);
+}
+
+void scurry_ota_tick(void)
+{
+    if (s_state == SCURRY_OTA_RECEIVING) {
+        int64_t elapsed = esp_timer_get_time() - s_last_activity_us;
+        if (elapsed >= (int64_t)SCURRY_OTA_RX_TIMEOUT_S * 1000000) {
+            ESP_LOGW(TAG, "receive inactivity timeout (%ds) at %lu bytes; aborting OTA",
+                     SCURRY_OTA_RX_TIMEOUT_S, (unsigned long)s_received);
+            scurry_ota_abort();
+        }
+    } else if (s_state == SCURRY_OTA_FAILED) {
+        int64_t elapsed = esp_timer_get_time() - s_last_activity_us;
+        if (elapsed >= (int64_t)SCURRY_OTA_FAILED_CLEAR_S * 1000000) {
+            ESP_LOGI(TAG, "clearing failed OTA state after %ds", SCURRY_OTA_FAILED_CLEAR_S);
+            ota_reset(SCURRY_OTA_IDLE);
+        }
+    }
 }
 
 void scurry_ota_progress(uint32_t *received, uint8_t *state)

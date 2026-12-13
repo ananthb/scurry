@@ -30,18 +30,19 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 
-use anyhow::{anyhow, Result};
-use core_foundation::base::TCFType;
+use anyhow::{anyhow, Context, Result};
+use core_foundation::base::{CFIndex, TCFType};
 use core_foundation::mach_port::{CFMachPort, CFMachPortRef};
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopSource};
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{
-    CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, EventField,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, EventField,
 };
-use scurry_proto::{button, kind, modifier, KeyState, MouseState};
+use scurry_proto::{button, kind, KeyState, MouseState};
 
-use crate::capture::{keymap, local_delta, Bounds};
+use crate::capture::{desktop_bounds, keymap, local_delta_displays, DisplayRect};
 use crate::ipc::DaemonState;
 use crate::transport::Dongle;
 
@@ -134,6 +135,23 @@ type TapCallback = unsafe extern "C" fn(
     user_info: *mut c_void,
 ) -> CGEventRef;
 
+type DisplayReconfigCallback =
+    unsafe extern "C" fn(display: u32, flags: u32, user_info: *mut c_void);
+
+type CFNotificationCallback = unsafe extern "C" fn(
+    center: *mut c_void,
+    observer: *mut c_void,
+    name: CFStringRef,
+    object: *const c_void,
+    user_info: *const c_void,
+);
+
+/// `CFNotificationSuspensionBehaviorDeliverImmediately`.
+const CF_NOTIFICATION_DELIVER_IMMEDIATELY: CFIndex = 4;
+
+/// `kCGDisplayBeginConfigurationFlag`.
+const CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+
 extern "C" {
     /// Decouples the hardware mouse from the on-screen cursor, so the local
     /// cursor stays put while deltas keep arriving. Returns a CGError; 0 is
@@ -145,6 +163,35 @@ extern "C" {
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: DisplayReconfigCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: DisplayReconfigCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+
+    fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+    fn CFNotificationCenterAddObserver(
+        center: *mut c_void,
+        observer: *const c_void,
+        callback: CFNotificationCallback,
+        name: CFStringRef,
+        object: *const c_void,
+        suspension_behavior: CFIndex,
+    );
+    fn CFNotificationCenterRemoveObserver(
+        center: *mut c_void,
+        observer: *const c_void,
+        name: CFStringRef,
+        object: *const c_void,
+    );
 
     fn CGEventTapCreate(
         tap: CGEventTapLocation,
@@ -169,8 +216,8 @@ fn location(event: CGEventRef) -> CGPoint {
     unsafe { CGEventGetLocation(event) }
 }
 
-fn flags(event: CGEventRef) -> CGEventFlags {
-    CGEventFlags::from_bits_truncate(unsafe { CGEventGetFlags(event) })
+fn flags(event: CGEventRef) -> u64 {
+    unsafe { CGEventGetFlags(event) }
 }
 
 /// The tap's mach port, so the callback can re-enable itself.
@@ -192,39 +239,85 @@ static PARK_Y: AtomicI32 = AtomicI32::new(0);
 static LAST_X: AtomicI32 = AtomicI32::new(0);
 static LAST_Y: AtomicI32 = AtomicI32::new(0);
 
-/// The main display's rectangle in points, cached so the hot path costs four
-/// atomic loads rather than a CoreGraphics call per event.
-///
-/// This is the rectangle the cursor is considered pinned against, and it is in
-/// the same units as the local screen in the layout: `CGEventGetLocation` is in
-/// points for the main display, and the 1512x982 in `scurry.toml` is this Mac's
-/// point size, not its pixel size.
-///
-/// With a second physical display attached the cursor can walk outside this
-/// rectangle -- macOS's global coordinate space spans every display -- and
-/// handoff would fire at the main display's edge rather than at the far edge of
-/// the desktop. The layout already models this Mac as exactly one screen, so
-/// that limitation is not new here; fixing it is a layout question rather than
-/// a capture one.
-static BOUNDS_X: AtomicI32 = AtomicI32::new(0);
-static BOUNDS_Y: AtomicI32 = AtomicI32::new(0);
-static BOUNDS_W: AtomicI32 = AtomicI32::new(1);
-static BOUNDS_H: AtomicI32 = AtomicI32::new(1);
+/// Maximum number of local physical displays cached in the stack-copied table.
+const MAX_LOCAL_DISPLAYS: usize = 16;
 
-fn refresh_display_bounds() {
-    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    BOUNDS_X.store(r.origin.x as i32, Ordering::Relaxed);
-    BOUNDS_Y.store(r.origin.y as i32, Ordering::Relaxed);
-    BOUNDS_W.store((r.size.width as i32).max(1), Ordering::Relaxed);
-    BOUNDS_H.store((r.size.height as i32).max(1), Ordering::Relaxed);
+const EMPTY_RECT: DisplayRect = DisplayRect {
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+};
+
+struct DisplayCache {
+    rects: [DisplayRect; MAX_LOCAL_DISPLAYS],
+    count: usize,
 }
 
-fn display_bounds() -> Bounds {
-    Bounds {
-        x: BOUNDS_X.load(Ordering::Relaxed),
-        y: BOUNDS_Y.load(Ordering::Relaxed),
-        width: BOUNDS_W.load(Ordering::Relaxed),
-        height: BOUNDS_H.load(Ordering::Relaxed),
+impl DisplayCache {
+    const fn new() -> Self {
+        Self {
+            rects: [EMPTY_RECT; MAX_LOCAL_DISPLAYS],
+            count: 0,
+        }
+    }
+}
+
+/// Active physical display rectangles in macOS global point coordinates,
+/// cached so the event tap hot path does zero allocations and never calls into
+/// CoreGraphics per event.
+static DISPLAYS: Mutex<DisplayCache> = Mutex::new(DisplayCache::new());
+
+fn rect_from_cg(r: CGRect) -> DisplayRect {
+    DisplayRect {
+        x: r.origin.x.floor() as i32,
+        y: r.origin.y.floor() as i32,
+        w: (r.size.width.round() as i32).max(1),
+        h: (r.size.height.round() as i32).max(1),
+    }
+}
+
+fn query_active_displays() -> ([DisplayRect; MAX_LOCAL_DISPLAYS], usize) {
+    let mut ids = [0u32; MAX_LOCAL_DISPLAYS];
+    let mut count = 0u32;
+    let err =
+        unsafe { CGGetActiveDisplayList(MAX_LOCAL_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
+    let mut rects = [EMPTY_RECT; MAX_LOCAL_DISPLAYS];
+    if err == 0 && count > 0 {
+        let n = (count as usize).min(MAX_LOCAL_DISPLAYS);
+        for (dst, &id) in rects.iter_mut().zip(ids.iter()).take(n) {
+            *dst = rect_from_cg(unsafe { CGDisplayBounds(id) });
+        }
+        (rects, n)
+    } else {
+        rects[0] = rect_from_cg(unsafe { CGDisplayBounds(CGMainDisplayID()) });
+        (rects, 1)
+    }
+}
+
+fn refresh_display_bounds() {
+    let (rects, count) = query_active_displays();
+    let mut cache = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.rects = rects;
+    cache.count = count;
+}
+
+fn cached_displays() -> ([DisplayRect; MAX_LOCAL_DISPLAYS], usize) {
+    let cache = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    (cache.rects, cache.count)
+}
+
+/// Bounding rectangle `(x, y, width, height)` of the local desktop across all
+/// active displays, in macOS point coordinates.
+pub fn local_desktop_rect() -> Option<(i32, i32, i32, i32)> {
+    refresh_display_bounds();
+    let (rects, count) = cached_displays();
+    desktop_bounds(&rects[..count]).map(|r| (r.x, r.y, r.w, r.h))
+}
+
+unsafe extern "C" fn on_display_reconfig(_display: u32, flags: u32, _user_info: *mut c_void) {
+    if flags & CG_DISPLAY_BEGIN_CONFIGURATION_FLAG == 0 {
+        refresh_display_bounds();
     }
 }
 
@@ -248,10 +341,22 @@ extern "C" fn restore_cursor() {
     }
 }
 
-extern "C" fn on_signal(_sig: i32) {
-    restore_cursor();
-    // _exit, not exit: async-signal-safe, and destructors would race here.
-    unsafe { libc::_exit(130) };
+/// Write end of the self-pipe used by [`on_signal`] to wake the cleanup thread.
+/// CoreGraphics calls are not async-signal-safe, so the signal handler only
+/// writes a single byte to this pipe and the dedicated thread performs cursor
+/// restoration on a normal stack.
+static SIGNAL_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: i32) {
+    let fd = SIGNAL_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        unsafe {
+            let _ = libc::write(fd, (&b as *const u8).cast::<c_void>(), 1);
+        }
+    } else {
+        unsafe { libc::_exit(128 + sig) };
+    }
 }
 
 /// Registered once per process. `install()` is retried until Accessibility is
@@ -262,6 +367,30 @@ static CLEANUP: Once = Once::new();
 fn install_cleanup() {
     CLEANUP.call_once(|| unsafe {
         libc::atexit(restore_cursor);
+        let mut fds = [-1i32; 2];
+        if libc::pipe(fds.as_mut_ptr()) == 0 {
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            let flags = libc::fcntl(write_fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            SIGNAL_PIPE_W.store(write_fd, Ordering::Relaxed);
+            let _ = std::thread::Builder::new()
+                .name("scurry-signal".into())
+                .spawn(move || {
+                    let mut sig = 0u8;
+                    loop {
+                        let n = libc::read(read_fd, (&mut sig as *mut u8).cast::<c_void>(), 1);
+                        if n > 0 {
+                            restore_cursor();
+                            std::process::exit(128 + sig as i32);
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+        }
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);
         libc::signal(libc::SIGHUP, on_signal as *const () as usize);
@@ -305,8 +434,11 @@ pub fn resync_cursor() {
     // A display may have been rearranged since the last look, and the centre
     // depends on its size.
     refresh_display_bounds();
-    let b = display_bounds();
-    let (x, y) = (b.x + b.width / 2, b.y + b.height / 2);
+    let (rects, count) = cached_displays();
+    let Some(b) = desktop_bounds(&rects[..count]) else {
+        return;
+    };
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
 
     // Stored before the warp, not after. The warp generates a motion event of
     // its own, and unless this side already believes the cursor is there, that
@@ -383,6 +515,12 @@ pub(super) fn set_focus(node: u8) {
             // Hide as well as freeze: a stationary visible cursor reads as a
             // hung Mac rather than as input having gone elsewhere.
         } else {
+            // Clear any buttons or keys tracked while remote so returning to
+            // local cannot carry stale state forward.
+            BUTTONS.store(0, Ordering::Relaxed);
+            if let Ok(mut held) = HELD.lock() {
+                *held = [0u8; 6];
+            }
             // `hold_cursor` warps the cursor, and a warp generates motion events
             // of its own. Those can still be in flight when focus comes back
             // here, so resume from the park point: the first local delta is then
@@ -445,30 +583,6 @@ static BUTTONS: AtomicU8 = AtomicU8::new(0);
 /// else the moment a second key went down.
 static HELD: Mutex<[u8; 6]> = Mutex::new([0u8; 6]);
 
-/// Translate macOS's modifier flags into the HID modifier byte.
-///
-/// The flags do not distinguish left from right, so everything maps to the left
-/// variant. Targets treat them identically for shortcuts, and the alternative
-/// -- tracking FlagsChanged keycodes to tell the sides apart -- buys nothing a
-/// user would notice.
-fn modifiers_from(flags: CGEventFlags) -> u8 {
-    use core_graphics::event::CGEventFlags as F;
-    let mut m = 0u8;
-    if flags.contains(F::CGEventFlagShift) {
-        m |= modifier::LSHIFT;
-    }
-    if flags.contains(F::CGEventFlagControl) {
-        m |= modifier::LCTRL;
-    }
-    if flags.contains(F::CGEventFlagAlternate) {
-        m |= modifier::LALT;
-    }
-    if flags.contains(F::CGEventFlagCommand) {
-        m |= modifier::LGUI;
-    }
-    m
-}
-
 /// Record a key going down or coming up. Returns false if nothing changed, so
 /// autorepeat does not flood the link with identical reports.
 fn track_key(usage: u8, pressed: bool) -> bool {
@@ -498,9 +612,49 @@ fn current_keys() -> [u8; 6] {
     HELD.lock().map(|h| *h).unwrap_or([0u8; 6])
 }
 
+/// Outbound HID report sent from the event tap callback to the dedicated writer
+/// thread so the tap callback never blocks on serial or BLE I/O.
+enum Outbound {
+    Mouse([u8; MouseState::WIRE_LEN]),
+    Key([u8; KeyState::WIRE_LEN]),
+}
+
 /// What the callback needs, behind the `user_info` pointer the tap carries.
 struct Tap {
-    link: Arc<Mutex<Dongle>>,
+    tx: mpsc::SyncSender<Outbound>,
+    state: Arc<DaemonState>,
+}
+
+/// Release held buttons and keys on the dongle and return focus to the local
+/// machine so the cursor is re-associated and visible.
+fn release_and_return_home(tap: &Tap) {
+    if !is_remote() {
+        return;
+    }
+    BUTTONS.store(0, Ordering::Relaxed);
+    if let Ok(mut held) = HELD.lock() {
+        *held = [0u8; 6];
+    }
+    let _ = tap.tx.try_send(Outbound::Key(KeyState::default().encode()));
+    let _ = tap
+        .tx
+        .try_send(Outbound::Mouse(MouseState::default().encode()));
+    set_focus(0);
+    tap.state.focus.store(0, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn on_screen_lock_change(
+    _center: *mut c_void,
+    observer: *mut c_void,
+    _name: CFStringRef,
+    _object: *const c_void,
+    _user_info: *const c_void,
+) {
+    if observer.is_null() {
+        return;
+    }
+    let tap = &*(observer as *const Tap);
+    release_and_return_home(tap);
 }
 
 /// Opaque handle keeping capture alive. Dropping it stops input capture.
@@ -509,8 +663,8 @@ pub struct CaptureHandle {
     source: CFRunLoopSource,
     runloop: CFRunLoop,
     /// The callback's context. Owned here rather than leaked, and freed only
-    /// after the run loop source has been removed, so no callback can still be
-    /// looking at it.
+    /// after the run loop source and observers have been removed, so no
+    /// callback can still be looking at it.
     ctx: *mut Tap,
 }
 
@@ -520,6 +674,19 @@ impl Drop for CaptureHandle {
             CGEventTapEnable(self.port.as_concrete_TypeRef() as *mut c_void, false);
             self.runloop
                 .remove_source(&self.source, kCFRunLoopCommonModes);
+            let _ = CGDisplayRemoveReconfigurationCallback(
+                on_display_reconfig,
+                self.ctx as *mut c_void,
+            );
+            let center = CFNotificationCenterGetDistributedCenter();
+            if !center.is_null() {
+                CFNotificationCenterRemoveObserver(
+                    center,
+                    self.ctx as *const c_void,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+            }
             let _ = TAP_PORT.compare_exchange(
                 self.port.as_concrete_TypeRef() as *mut c_void,
                 core::ptr::null_mut(),
@@ -568,12 +735,12 @@ fn build(dongle: Arc<Mutex<Dongle>>, state: Arc<DaemonState>) -> Result<CaptureH
     // every failed attempt left another reader behind on its own dup of the
     // serial fd. `watch` is idempotent now, but the order still means a failed
     // install starts nothing that was not already running.
-    let tap = create_tap(Arc::clone(&dongle))?;
+    let tap = create_tap(Arc::clone(&dongle), Arc::clone(&state))?;
     super::watch(&dongle, &state)?;
     Ok(tap)
 }
 
-fn create_tap(link: Arc<Mutex<Dongle>>) -> Result<CaptureHandle> {
+fn create_tap(link: Arc<Mutex<Dongle>>, state: Arc<DaemonState>) -> Result<CaptureHandle> {
     // Gestures go in as a range rather than named one by one: the point is that
     // every type in it reaches the callback so it can be swallowed, not that we
     // do anything different with each.
@@ -582,7 +749,22 @@ fn create_tap(link: Arc<Mutex<Dongle>>) -> Result<CaptureHandle> {
         .copied()
         .chain(ev::GESTURE_FIRST..=ev::GESTURE_LAST)
         .fold(0u64, |m, t| m | (1u64 << t));
-    let ctx = Box::into_raw(Box::new(Tap { link }));
+    let (tx, rx) = mpsc::sync_channel::<Outbound>(256);
+    std::thread::Builder::new()
+        .name("scurry-capture-tx".into())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let Ok(mut l) = link.lock() else {
+                    continue;
+                };
+                let _ = match msg {
+                    Outbound::Mouse(buf) => l.send(kind::MOUSE, &buf),
+                    Outbound::Key(buf) => l.send(kind::KEY, &buf),
+                };
+            }
+        })
+        .context("spawning capture sender thread")?;
+    let ctx = Box::into_raw(Box::new(Tap { tx, state }));
 
     let port = unsafe {
         CGEventTapCreate(
@@ -618,6 +800,33 @@ fn create_tap(link: Arc<Mutex<Dongle>>) -> Result<CaptureHandle> {
         TAP_PORT.store(port.as_concrete_TypeRef() as *mut c_void, Ordering::Relaxed);
         runloop.add_source(&source, kCFRunLoopCommonModes);
         CGEventTapEnable(port.as_concrete_TypeRef() as *mut c_void, true);
+
+        report(
+            "CGDisplayRegisterReconfigurationCallback",
+            CGDisplayRegisterReconfigurationCallback(on_display_reconfig, ctx as *mut c_void),
+        );
+
+        let center = CFNotificationCenterGetDistributedCenter();
+        if !center.is_null() {
+            let locked = CFString::new("com.apple.screenIsLocked");
+            let unlocked = CFString::new("com.apple.screenIsUnlocked");
+            CFNotificationCenterAddObserver(
+                center,
+                ctx as *const c_void,
+                on_screen_lock_change,
+                locked.as_concrete_TypeRef(),
+                core::ptr::null(),
+                CF_NOTIFICATION_DELIVER_IMMEDIATELY,
+            );
+            CFNotificationCenterAddObserver(
+                center,
+                ctx as *const c_void,
+                on_screen_lock_change,
+                unlocked.as_concrete_TypeRef(),
+                core::ptr::null(),
+                CF_NOTIFICATION_DELIVER_IMMEDIATELY,
+            );
+        }
     }
     Ok(CaptureHandle {
         port,
@@ -685,6 +894,12 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
             return true;
         }
         let vk = field(event, EventField::KEYBOARD_EVENT_KEYCODE);
+        let raw_flags = flags(event);
+        if etype == ev::KEY_DOWN && keymap::is_escape_home_hotkey(vk, raw_flags) {
+            eprintln!("emergency return-home hotkey pressed; returning focus to local");
+            release_and_return_home(tap);
+            return false;
+        }
         let changed = match (etype, keymap::hid_usage(vk)) {
             (ev::KEY_DOWN, Some(u)) => track_key(u, true),
             (ev::KEY_UP, Some(u)) => track_key(u, false),
@@ -695,12 +910,10 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
         };
         if changed {
             let ks = KeyState {
-                modifiers: modifiers_from(flags(event)),
+                modifiers: keymap::modifiers_from(raw_flags),
                 keys: current_keys(),
             };
-            if let Ok(mut l) = tap.link.lock() {
-                let _ = l.send(kind::KEY, &ks.encode());
-            }
+            let _ = tap.tx.try_send(Outbound::Key(ks.encode()));
         }
         hold_cursor();
         return false; // typing belongs to the other machine
@@ -737,7 +950,7 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
             device
         } else {
             let loc = location(event);
-            let now = (loc.x as i32, loc.y as i32);
+            let now = (loc.x.floor() as i32, loc.y.floor() as i32);
             let prev = (
                 LAST_X.load(Ordering::Relaxed),
                 LAST_Y.load(Ordering::Relaxed),
@@ -746,7 +959,8 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
             // and the park position is read from here the moment it does.
             LAST_X.store(now.0, Ordering::Relaxed);
             LAST_Y.store(now.1, Ordering::Relaxed);
-            local_delta(prev, now, device, display_bounds())
+            let (rects, count) = cached_displays();
+            local_delta_displays(prev, now, device, &rects[..count])
         };
         state.dx = clamp_i16(dx as i64);
         state.dy = clamp_i16(dy as i64);
@@ -761,12 +975,10 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
     }
     state.buttons = BUTTONS.load(Ordering::Relaxed);
 
-    // Held only for the write. The control socket wants this lock too, and
-    // blocking a tray query behind pointer motion would make the settings
-    // window feel stuck.
-    if let Ok(mut l) = tap.link.lock() {
-        let _ = l.send(kind::MOUSE, &state.encode());
-    }
+    // Never block the event tap callback on serial or BLE I/O; dropping an
+    // update when the bounded queue is full is far better than triggering
+    // TAP_DISABLED_BY_TIMEOUT.
+    let _ = tap.tx.try_send(Outbound::Mouse(state.encode()));
 
     if remote {
         hold_cursor(); // re-assert; see hold_cursor()
@@ -784,11 +996,10 @@ fn handle(etype: u32, event: CGEventRef, tap: &Tap) -> bool {
 pub fn accessibility_trusted(prompt: bool) -> bool {
     use core_foundation::base::CFTypeRef;
     use core_foundation::dictionary::CFDictionary;
-    use core_foundation::string::CFString;
 
     extern "C" {
         fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
-        static kAXTrustedCheckOptionPrompt: core_foundation::string::CFStringRef;
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
     }
     unsafe {
         let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
