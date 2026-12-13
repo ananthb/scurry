@@ -443,7 +443,7 @@ impl SettingsApp {
                     } else {
                         ui.visuals().widgets.noninteractive.fg_stroke.color
                     };
-                    let stroke_width = if is_selected || is_overlap { 2.0 } else { 1.0 };
+                    let stroke_width: f32 = if is_selected || is_overlap { 2.0 } else { 1.0 };
 
                     painter.rect_filled(rect, rounding, fill);
                     painter.rect_stroke(
@@ -647,12 +647,14 @@ impl eframe::App for SettingsApp {
                     let mut frame = egui::Frame::group(ui.style());
                     if is_overlap {
                         frame = frame.stroke(egui::Stroke::new(
-                            1.5,
+                            1.5_f32,
                             egui::Color32::from_rgb(0xe5, 0x53, 0x53),
                         ));
                     } else if is_selected {
-                        frame = frame
-                            .stroke(egui::Stroke::new(1.5, ui.visuals().selection.stroke.color));
+                        frame = frame.stroke(egui::Stroke::new(
+                            1.5_f32,
+                            ui.visuals().selection.stroke.color,
+                        ));
                     }
 
                     frame.show(ui, |ui| {

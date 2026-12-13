@@ -324,7 +324,7 @@ impl FirmwarePane {
             ui.add_space(4.0);
             egui::Frame::group(ui.style())
                 .stroke(egui::Stroke::new(
-                    1.5,
+                    1.5_f32,
                     egui::Color32::from_rgb(0xe5, 0x99, 0x33),
                 ))
                 .show(ui, |ui| {
