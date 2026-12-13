@@ -373,17 +373,87 @@ fn request(d: &mut Dongle, req: u8, payload: &[u8], want: u8) -> Result<Message>
     bail!("the dongle did not answer a {} within 3s", name(req))
 }
 
-fn run() -> Result<()> {
-    use std::sync::{Arc, Mutex};
+/// Backoff schedule for headless `scurry-ctl run` reconnection:
+/// 1 s -> 2 s -> 5 s (capped).
+fn reconnect_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(1),
+        1 => Duration::from_secs(2),
+        _ => Duration::from_secs(5),
+    }
+}
 
-    // Headless capture owns the link itself; there is no app to defer to.
-    let link = if wireless_requested() {
+fn open_capture_dongle(wireless: bool) -> Result<Dongle> {
+    if wireless {
         eprintln!("scanning for a dongle over BLE...");
-        Dongle::open_wireless(SCAN_FOR)?
+        Dongle::open_wireless(SCAN_FOR)
     } else {
         let path = Dongle::autodetect()?;
-        Dongle::open(&path)?
-    };
+        Dongle::open(&path)
+    }
+}
+
+fn supervise_link(
+    dongle: std::sync::Arc<std::sync::Mutex<Dongle>>,
+    state: std::sync::Arc<scurry_ctl::ipc::DaemonState>,
+    wireless: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if !scurry_ctl::capture::take_link_failure() {
+            continue;
+        }
+
+        eprintln!("dongle link lost; attempting to reconnect...");
+        let mut attempt = 0u32;
+        while !stop.load(Ordering::SeqCst) {
+            let delay = reconnect_backoff(attempt);
+            attempt = attempt.saturating_add(1);
+
+            match open_capture_dongle(wireless) {
+                Ok(fresh) => {
+                    let described = fresh.describe();
+                    scurry_ctl::capture::stop_reader();
+                    {
+                        let mut guard = dongle.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = fresh;
+                    }
+                    // Clear any failure latched while swapping handles.
+                    let _ = scurry_ctl::capture::take_link_failure();
+                    if let Err(e) = scurry_ctl::capture::watch(&dongle, &state) {
+                        eprintln!("could not read from the reattached dongle: {e}");
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    scurry_ctl::capture::resync_cursor();
+                    eprintln!("dongle: {described} (reattached)");
+                    break;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "reconnect failed ({e}); retrying in {}s...",
+                        delay.as_secs()
+                    );
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let wireless = wireless_requested();
+    // Headless capture owns the link itself; there is no app to defer to.
+    let link = open_capture_dongle(wireless)?;
     eprintln!("dongle: {}", link.describe());
     let dongle = Arc::new(Mutex::new(link));
     let state = Arc::new(scurry_ctl::ipc::DaemonState::default());
@@ -399,7 +469,22 @@ fn run() -> Result<()> {
         }
     });
 
-    scurry_ctl::capture::run(dongle, state)
+    // Keep the control socket and capture tap alive across cable unplugs or
+    // BLE drops by re-opening the dongle and swapping it inside the mutex.
+    let stop_supervisor = Arc::new(AtomicBool::new(false));
+    let sup_stop = Arc::clone(&stop_supervisor);
+    let sup_dongle = Arc::clone(&dongle);
+    let sup_state = Arc::clone(&state);
+    std::thread::Builder::new()
+        .name("scurry-link-supervisor".into())
+        .spawn(move || {
+            supervise_link(sup_dongle, sup_state, wireless, sup_stop);
+        })
+        .context("spawning link supervisor")?;
+
+    let res = scurry_ctl::capture::run(dongle, state);
+    stop_supervisor.store(true, Ordering::SeqCst);
+    res
 }
 
 fn probe() -> Result<()> {
@@ -661,4 +746,17 @@ fn latency() -> Result<()> {
     println!("  max    {:.1} ms", ms(samples[ROUNDS - 1]));
     println!("  mean   {:.1} ms", total / ROUNDS as f64);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_reconnect_backoff_caps_at_five_seconds() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(5));
+        assert_eq!(reconnect_backoff(10), Duration::from_secs(5));
+    }
 }

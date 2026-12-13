@@ -32,6 +32,10 @@ const USER_AGENT: &str = concat!("scurry-ctl/", env!("CARGO_PKG_VERSION"));
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Keyless cosign identity regexp and OIDC issuer for GitHub Actions releases.
+const COSIGN_IDENTITY_REGEXP: &str = "https://github.com/ananthb/scurry/.*";
+const COSIGN_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
 /// What the update needs from a link to the dongle.
 ///
 /// A trait rather than a concrete type because the same transfer runs over the
@@ -53,6 +57,10 @@ pub struct Release {
     pub factory_url: Option<String>,
     /// URL of the signed checksum manifest, when the release has one.
     pub checksums_url: Option<String>,
+    /// URL of the detached cosign signature over `SHA256SUMS`, when present.
+    pub checksums_sig_url: Option<String>,
+    /// URL of the cosign signing certificate for `SHA256SUMS`, when present.
+    pub checksums_pem_url: Option<String>,
 }
 
 /// Ask GitHub what the latest release is.
@@ -93,6 +101,8 @@ pub fn latest_release() -> Result<Release> {
         firmware_url,
         factory_url: find(crate::provision::FACTORY_ASSET),
         checksums_url: find("SHA256SUMS"),
+        checksums_sig_url: find("SHA256SUMS.sig"),
+        checksums_pem_url: find("SHA256SUMS.pem"),
     })
 }
 
@@ -111,16 +121,10 @@ fn get(url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Download a release's firmware, checking it against the release's own
-/// checksum manifest.
-///
-/// Worth being precise about what that check is worth: it catches a truncated
-/// or corrupted download, which is the failure that actually happens. It does
-/// not establish that the release is genuine, because anyone who could alter
-/// the image could alter the manifest beside it. The release also carries
-/// `SHA256SUMS.sig` and a cosign certificate, and verifying those is what would
-/// make this authentic rather than merely intact. That is a worthwhile next
-/// step and is not done here.
+/// Download a release's firmware, verifying it against the release's required
+/// `SHA256SUMS` manifest and, when `cosign` is installed and the release
+/// includes `SHA256SUMS.sig` and `SHA256SUMS.pem`, verifying the keyless
+/// cosign signature over the manifest.
 pub fn download_firmware(release: &Release) -> Result<Vec<u8>> {
     download_asset(release, FIRMWARE_ASSET, &release.firmware_url)
 }
@@ -138,31 +142,144 @@ pub fn download_factory(release: &Release) -> Result<Vec<u8>> {
     download_asset(release, crate::provision::FACTORY_ASSET, url)
 }
 
-fn download_asset(release: &Release, name: &str, url: &str) -> Result<Vec<u8>> {
-    let image = get(url)?;
-
-    let Some(sums) = &release.checksums_url else {
-        eprintln!(
-            "warning: release {} has no SHA256SUMS to check against",
+fn require_checksums_url<'a>(release: &'a Release, name: &str) -> Result<&'a str> {
+    release.checksums_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "release {} has no SHA256SUMS manifest; refusing unverified download of {name}",
             release.tag
-        );
-        return Ok(image);
-    };
+        )
+    })
+}
 
-    let manifest = get(sums)?;
-    let manifest = String::from_utf8_lossy(&manifest);
-    let want = manifest
+fn parse_checksum(manifest: &str, name: &str) -> Result<String> {
+    manifest
         .lines()
         .find_map(|l| {
             let (sum, got) = l.split_once("  ")?;
-            (got.trim() == name).then(|| sum.trim().to_string())
+            let sum = sum.trim();
+            (got.trim() == name && !sum.is_empty()).then(|| sum.to_ascii_lowercase())
         })
-        .ok_or_else(|| anyhow!("SHA256SUMS does not mention {name}"))?;
+        .ok_or_else(|| anyhow!("SHA256SUMS does not mention {name}"))
+}
 
-    let got = hex(&Sha256::digest(&image));
+fn verify_sha256(manifest: &[u8], name: &str, image: &[u8]) -> Result<()> {
+    let manifest = std::str::from_utf8(manifest).context("SHA256SUMS is not valid UTF-8")?;
+    let want = parse_checksum(manifest, name)?;
+    let got = hex(&Sha256::digest(image));
     if got != want {
         bail!("the downloaded {name} does not match the release checksum:\n  expected {want}\n  got      {got}");
     }
+    Ok(())
+}
+
+/// RAII guard that removes a temporary directory when dropped.
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating temp dir {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_in_path(bin: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|p| is_executable_file(p))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+fn verify_cosign(sums: &[u8], sig: &[u8], pem: &[u8]) -> Result<()> {
+    verify_cosign_with(std::ffi::OsStr::new("cosign"), sums, sig, pem)
+}
+
+fn verify_cosign_with(bin: &std::ffi::OsStr, sums: &[u8], sig: &[u8], pem: &[u8]) -> Result<()> {
+    let tmp = TempDirGuard::new("scurry-cosign")?;
+    let sums_path = tmp.path().join("SHA256SUMS");
+    let sig_path = tmp.path().join("SHA256SUMS.sig");
+    let pem_path = tmp.path().join("SHA256SUMS.pem");
+
+    std::fs::write(&sums_path, sums).context("writing SHA256SUMS for cosign verification")?;
+    std::fs::write(&sig_path, sig).context("writing SHA256SUMS.sig for cosign verification")?;
+    std::fs::write(&pem_path, pem).context("writing SHA256SUMS.pem for cosign verification")?;
+
+    let output = std::process::Command::new(bin)
+        .args(["verify-blob", "--certificate"])
+        .arg(&pem_path)
+        .arg("--signature")
+        .arg(&sig_path)
+        .args([
+            "--certificate-identity-regexp",
+            COSIGN_IDENTITY_REGEXP,
+            "--certificate-oidc-issuer",
+            COSIGN_OIDC_ISSUER,
+        ])
+        .arg(&sums_path)
+        .output()
+        .with_context(|| format!("running {}", bin.to_string_lossy()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "cosign signature verification failed (exit status {})",
+                output.status
+            );
+        }
+        bail!("cosign signature verification failed: {detail}");
+    }
+    Ok(())
+}
+
+fn download_asset(release: &Release, name: &str, url: &str) -> Result<Vec<u8>> {
+    let sums_url = require_checksums_url(release, name)?;
+    let manifest = get(sums_url)?;
+    let image = get(url)?;
+
+    verify_sha256(&manifest, name, &image)?;
+
+    if let (Some(sig_url), Some(pem_url)) = (&release.checksums_sig_url, &release.checksums_pem_url)
+    {
+        if find_in_path("cosign").is_some() {
+            let sig = get(sig_url)?;
+            let pem = get(pem_url)?;
+            verify_cosign(&manifest, &sig, &pem)?;
+        } else {
+            eprintln!(
+                "note: SHA-256 matched for {name}; skipping keyless signature verification \
+                 because `cosign` is not installed"
+            );
+        }
+    }
+
     Ok(image)
 }
 
@@ -455,5 +572,81 @@ mod tests {
         let mut link = MockLink::ok();
         assert!(flash(&mut link, b"not-esp32", &mut |_, _| {}).is_err());
         assert_eq!(link.expected_len, 0);
+    }
+
+    #[test]
+    fn missing_checksums_manifest_is_rejected() {
+        let rel = Release {
+            tag: "v0.1.0".into(),
+            firmware_url: "https://example.invalid/firmware.bin".into(),
+            factory_url: None,
+            checksums_url: None,
+            checksums_sig_url: None,
+            checksums_pem_url: None,
+        };
+        let err = require_checksums_url(&rel, FIRMWARE_ASSET).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA256SUMS"), "{err:#}");
+    }
+
+    #[test]
+    fn verify_sha256_enforces_entry_and_digest() {
+        let image = b"firmware-bytes";
+        let good_hash = hex(&Sha256::digest(image));
+        let manifest = format!("{good_hash}  {FIRMWARE_ASSET}\n0000  other.bin\n");
+
+        // Valid hash passes.
+        verify_sha256(manifest.as_bytes(), FIRMWARE_ASSET, image).unwrap();
+
+        // Uppercase hex in manifest also passes.
+        let upper_manifest = format!("{}  {FIRMWARE_ASSET}\n", good_hash.to_ascii_uppercase());
+        verify_sha256(upper_manifest.as_bytes(), FIRMWARE_ASSET, image).unwrap();
+
+        // Missing entry fails.
+        let err = verify_sha256(manifest.as_bytes(), "missing.bin", image).unwrap_err();
+        assert!(format!("{err:#}").contains("does not mention"), "{err:#}");
+
+        // Mismatched hash fails.
+        let err = verify_sha256(manifest.as_bytes(), FIRMWARE_ASSET, b"tampered").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the release checksum"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn verify_cosign_reports_failure_and_cleans_up_temp_dir() {
+        // Non-existent binary reports an error.
+        let err = verify_cosign_with(
+            std::ffi::OsStr::new("scurry-definitely-missing-cosign-bin"),
+            b"sums",
+            b"sig",
+            b"pem",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("scurry-definitely-missing-cosign-bin"),
+            "{err:#}"
+        );
+
+        // Failing exit status reports a clear verification error.
+        let err =
+            verify_cosign_with(std::ffi::OsStr::new("false"), b"sums", b"sig", b"pem").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cosign signature verification failed"),
+            "{err:#}"
+        );
+
+        // Succeeding command returns Ok.
+        verify_cosign_with(std::ffi::OsStr::new("true"), b"sums", b"sig", b"pem").unwrap();
+
+        // TempDirGuard removes its directory on drop.
+        let path = {
+            let guard = TempDirGuard::new("scurry-cosign-test").unwrap();
+            let p = guard.path().to_path_buf();
+            std::fs::write(p.join("probe"), b"ok").unwrap();
+            assert!(p.exists());
+            p
+        };
+        assert!(!path.exists(), "TempDirGuard must clean up on drop");
     }
 }
