@@ -11,44 +11,55 @@ use crate::ipc::DaemonState;
 use crate::transport::Dongle;
 
 pub mod keymap;
+pub mod linux_keymap;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
     accessibility_trusted, install, local_desktop_rect, resync_cursor, run, CaptureHandle,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub use linux::{install, local_desktop_rect, resync_cursor, run, CaptureHandle};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn run(
     _dongle: std::sync::Arc<std::sync::Mutex<crate::transport::Dongle>>,
     _state: std::sync::Arc<crate::ipc::DaemonState>,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("input capture is only implemented for macOS so far")
+    anyhow::bail!("input capture is only implemented for macOS and Linux so far")
 }
 
-/// Applied to every FOCUS announcement. On macOS this parks and hides the local
-/// cursor; elsewhere there is nothing to park, so only [`DaemonState::focus`]
-/// moves.
+/// Applied to every FOCUS announcement. On macOS and Linux this parks/hides
+/// or grabs/releases local input; elsewhere only [`DaemonState::focus`] moves.
 #[cfg(target_os = "macos")]
 fn apply_focus(node: u8) {
     macos::set_focus(node);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn apply_focus(node: u8) {
+    linux::set_focus(node);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn apply_focus(_node: u8) {}
 
-/// Nothing to reconcile without a local cursor to move. See the macOS version
-/// for what this is for.
-#[cfg(not(target_os = "macos"))]
+/// Nothing to reconcile without a local cursor to move. See the platform
+/// backends for what this is for.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn resync_cursor() {}
 
 /// Bounding rectangle `(x, y, width, height)` of the local desktop across all
 /// active displays, in the same point units input capture uses.
 ///
 /// Returns `None` on platforms without local display enumeration.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn local_desktop_rect() -> Option<(i32, i32, i32, i32)> {
     None
 }

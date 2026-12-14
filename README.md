@@ -28,7 +28,7 @@ nothing to install anywhere.
 
 ## Status
 
-Mouse and keyboard both work, across two targets, driven from macOS.
+Mouse and keyboard both work, across two targets, driven from macOS or Linux.
 
 Keyboard was never merely more of the same — the controller sees OS keysyms,
 the dongle must emit raw HID usage codes, and the target applies its own keymap
@@ -39,14 +39,14 @@ guess.
 |---|---|
 | `scurry-proto` wire format | done, tested, `no_std` verified on riscv32imc |
 | `scurry-ctl` layout engine | done, tested |
-| `scurry-ctl` input capture | macOS event tap, working on device |
+| `scurry-ctl` input capture | macOS event tap; Linux Wayland (`xdg-desktop-portal` InputCapture + EIS) and X11 (XInput2 + RandR) |
 | dongle BLE HID firmware | working: mouse and keyboard reach bonded targets |
 | 0.42" OLED status display | working: identity, links, pairing window, passkey |
 | firmware updates over the link | working: verified over the cable, onto a live dongle |
 | provisioning a blank board | written; not yet run against a board that needed it |
 | status LED | working: blink while pairing, solid while linked |
 | wireless controller link | experimental; works, see [002](doc/experiments/002-wireless-control-link.md) |
-| Linux and Windows capture | not started |
+| Windows capture | not started |
 
 Everything that was not obviously going to work is written up in
 [`doc/experiments/`](doc/experiments/), verdict first.
