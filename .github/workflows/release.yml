@@ -181,6 +181,8 @@ jobs:
         run: |
           cd artifacts
           cosign sign-blob --yes \
+            --new-bundle-format=false \
+            --use-signing-config=false \
             --output-signature SHA256SUMS.sig \
             --output-certificate SHA256SUMS.pem \
             SHA256SUMS
