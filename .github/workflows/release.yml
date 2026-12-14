@@ -52,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
+        with:
+          use-magic-cache: "false"
 
       - name: Build tarball
         run: |
@@ -93,6 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
+        with:
+          use-magic-cache: "false"
 
       # The derivation rewrites /nix/store dylib paths and then fails the build
       # if any survive, so a DMG that would not open on a stock Mac never
@@ -122,6 +126,8 @@ jobs:
           # permanently out of date.
           fetch-depth: 0
       - uses: ./.github/actions/setup-nix
+        with:
+          use-magic-cache: "false"
 
       # Two images. The app image is what an update installs: it goes into the
       # inactive slot and nothing else is touched. The factory image is
@@ -166,7 +172,7 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
 
       # Only SHA256SUMS is signed. Verifying one signature and then checking
       # the manifest covers every artifact, which is cheaper for us and simpler
