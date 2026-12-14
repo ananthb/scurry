@@ -33,7 +33,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 
 /// Ceiling on the wait between capture retries once one has failed for a reason
 /// other than missing permission.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How long a wireless scan runs before giving up and letting the next poll
@@ -107,7 +107,7 @@ struct App {
     link: Option<Arc<Mutex<Dongle>>>,
     state: Arc<DaemonState>,
     /// Kept alive because dropping the tap stops input capture.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     _tap: Option<scurry_ctl::capture::CaptureHandle>,
     socket_started: bool,
     /// Most recent answer from the dongle. Written by a background poller so
@@ -144,15 +144,15 @@ struct App {
     /// Deadline until which the dongle's wireless controller pairing window is
     /// expected to remain open.
     pairing_until: Option<Instant>,
-    /// Last capture setup error (macOS), shown in the tray status line so
-    /// failures are visible outside stderr.
+    /// Last capture setup error, shown in the tray status line so failures are
+    /// visible outside stderr.
     capture_error: Option<String>,
     /// When capture may next be attempted. Retrying on every poll meant
     /// `CGEventTapCreate` was called every two seconds for as long as the user
     /// took to grant Accessibility.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     next_capture_try: Instant,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     capture_backoff: Duration,
 }
 
@@ -162,7 +162,7 @@ impl App {
             tray: None,
             link: None,
             state: Arc::new(DaemonState::default()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             _tap: None,
             socket_started: false,
             snapshot: Arc::new(Mutex::new(Snapshot::NoDongle)),
@@ -176,9 +176,9 @@ impl App {
             pairing_rx: None,
             pairing_until: None,
             capture_error: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             next_capture_try: Instant::now(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             capture_backoff: REFRESH,
         }
     }
@@ -195,7 +195,7 @@ impl App {
     /// used to leave the app holding the serial port while serving nothing:
     /// capture dead, no control socket, and the CLI locked out of a port it
     /// could otherwise have used.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn try_start_capture(&mut self) {
         let Some(link) = &self.link else { return };
         if self._tap.is_some() || Instant::now() < self.next_capture_try {
@@ -205,6 +205,7 @@ impl App {
         // only fail, and calling it every two seconds for however long the user
         // takes to find the switch is pure noise; the trust check answers the
         // same question without touching the event system.
+        #[cfg(target_os = "macos")]
         if !scurry_ctl::capture::accessibility_trusted(false) {
             self.capture_error = None;
             self.next_capture_try = Instant::now() + REFRESH;
@@ -218,8 +219,7 @@ impl App {
                 self.capture_error = None;
             }
             Err(e) => {
-                // Trusted and still failing means something other than
-                // permission, which is unlikely to clear up within two seconds.
+                // Failing here is unlikely to clear up within two seconds.
                 // Back off, so a persistent failure does not repeat the same
                 // complaint forever.
                 self.capture_error = Some(format!("Capture unavailable: {e}"));
@@ -250,10 +250,10 @@ impl App {
 
         match decide_attach(self.link.is_some(), self.link_failed, cable_available) {
             Attach::Hold => {
-                // Attached and healthy. Capture may still be waiting on Accessibility,
-                // so keep trying: granting it takes effect on a later poll rather than
-                // needing the app to be restarted.
-                #[cfg(target_os = "macos")]
+                // Attached and healthy. Capture may still be waiting on
+                // permissions or session setup, so keep trying on later polls
+                // rather than needing the app to be restarted.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 self.try_start_capture();
             }
             Attach::Reopen => self.reopen(),
@@ -405,7 +405,7 @@ impl App {
 
         // Now that there is a link to capture for, and without waiting for the
         // next poll.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.try_start_capture();
     }
 
